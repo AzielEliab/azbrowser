@@ -16,6 +16,7 @@ from azbrowser.meshguard import vouch_message, witness_message
 from azbrowser.meshledger import MeshDirectory
 from azbrowser.names import classify_destination
 from azbrowser.receipts import Ledger
+from azbrowser.sandbox import authorizer_mac
 
 PAGE = "<h1>Library</h1><p>Local-first shelf.</p>"
 
@@ -238,15 +239,25 @@ def test_secret_key_never_enters_the_browser():
 
 def test_ungranted_network_blocked_and_grant_has_receipt():
     record = signed_record()
-    eng = engine_with(record)
+    key = b"test-authorizer-key!"
+    eng = Engine(Ledger(), mesh=MeshDirectory([record], http=False), authorizer_key=key)
     origin = "aziel://library"
     blocked = eng.capability_check({"origin": origin, "kind": "network", "target": "https://tracker.example/pixel"})
     assert blocked["ok"] is False
     assert blocked["code"] == "FG-GATE-REFUSE"
     assert blocked["reason"] == "network_not_granted"
-    grant = eng.capability_grant({"origin": origin, "capability": "network", "resource": "https://tracker.example"})
+    grant = eng.capability_grant(
+        {
+            "origin": origin,
+            "capability": "network",
+            "resource": "https://tracker.example",
+            "authorizer_mac": authorizer_mac(key, "operator", origin, "network", "https://tracker.example"),
+        }
+    )
     assert grant["ok"] is True
+    assert grant["authorizer_verified"] is True
     assert grant["receipt"]["action"] == "capability_grant"
+    assert grant["receipt"]["payload"]["node_signature"] is None
     assert grant["keys_leave_node"] is False
     allowed = eng.capability_check({"origin": origin, "kind": "network", "target": "https://tracker.example/pixel"})
     assert allowed["ok"] is True

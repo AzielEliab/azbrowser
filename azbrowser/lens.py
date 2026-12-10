@@ -118,6 +118,14 @@ _REASONS: dict[str, tuple[str, str]] = {
         "This capability request needs an origin, a kind, and a resource.",
         "Name all three. Kinds are network, fetch, storage, and file.",
     ),
+    "authorizer_unconfigured": (
+        "AZ Browser has no authorizer key configured, so this grant was refused.",
+        "Configure the authorizer key on this node, then send the grant again. A page cannot grant itself access.",
+    ),
+    "unverified_authorizer": (
+        "AZ Browser could not verify who authorized this grant, so it was refused.",
+        "Send the grant with an HMAC from the configured authorizer. A page cannot grant itself access.",
+    ),
     "bad_island": (
         "Island mode needs true or false.",
         "Send enabled true to leave the mesh, or false to rejoin. Local apps and the ordinary web stay available either way.",

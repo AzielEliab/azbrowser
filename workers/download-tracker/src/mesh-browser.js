@@ -1392,9 +1392,94 @@ export function originOf(target) {
   }
 }
 
-export function capabilityDecision(grants, origin, kind, target) {
-  const map = { network: "network", net: "network", fetch: "fetch", cross_origin: "fetch", storage: "storage", file: "file" };
-  const norm = map[String(kind || "").toLowerCase()] || "";
+const GRANT_KINDS = { network: "network", net: "network", fetch: "fetch", cross_origin: "fetch", storage: "storage", file: "file" };
+const GRANT_SECRET = new Set([
+  "private_key", "privatekey", "secret_key", "secretkey", "signing_key", "signingkey",
+  "seed", "priv", "privkey", "ed25519_secret", "sk", "secret",
+  "authorizer_key", "authorizer_secret", "hmac_key",
+]);
+const AUTHORIZER_ID = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,78}[A-Za-z0-9])?$/;
+
+export function grantPayloadHasSecret(payload) {
+  if (!payload || typeof payload !== "object") return false;
+  return Object.keys(payload).some((key) => GRANT_SECRET.has(String(key).toLowerCase().replace(/-/g, "_")));
+}
+
+export function parseAuthorizerKey(raw) {
+  if (raw instanceof Uint8Array) return raw.byteLength >= 16 ? raw : null;
+  const text = String(raw || "").trim();
+  if (!text) return null;
+  if (/^[0-9a-fA-F]{32,}$/.test(text) && text.length % 2 === 0) {
+    const out = new Uint8Array(text.length / 2);
+    for (let i = 0; i < out.length; i += 1) out[i] = Number.parseInt(text.slice(i * 2, i * 2 + 2), 16);
+    return out.byteLength >= 16 ? out : null;
+  }
+  const bytes = new TextEncoder().encode(text);
+  return bytes.byteLength >= 16 ? bytes : null;
+}
+
+export function parseAuthorizerId(raw) {
+  const text = String(raw || "").trim();
+  return AUTHORIZER_ID.test(text) ? text : "";
+}
+
+export function grantBinding(authorizer, origin, capability, resource) {
+  return canonical({
+    authorizer,
+    capability,
+    origin,
+    product: "AZ Browser",
+    resource,
+    v: 1,
+  });
+}
+
+function macEqual(presented, expected) {
+  const got = String(presented || "").trim().toLowerCase();
+  const want = String(expected || "");
+  if (got.length !== want.length || got.length !== 64) return false;
+  let diff = 0;
+  for (let i = 0; i < got.length; i += 1) diff |= got.charCodeAt(i) ^ want.charCodeAt(i);
+  return diff === 0;
+}
+
+export async function authorizerMacMatches(key, authorizer, origin, capability, resource, presented) {
+  try {
+    const expected = await authorizerMac(key, authorizer, origin, capability, resource);
+    return macEqual(presented, expected);
+  } catch {
+    return false;
+  }
+}
+
+export async function authorizerMac(key, authorizer, origin, capability, resource) {
+  const raw = parseAuthorizerKey(key);
+  const kind = GRANT_KINDS[String(capability || "").trim().toLowerCase()] || "";
+  const originN = originOf(origin);
+  const resourceN = String(resource || "").trim();
+  const ident = parseAuthorizerId(authorizer);
+  if (!raw || !kind || !originN || !resourceN || !ident) {
+    throw new Error("authorizer mac needs a key, authorizer, origin, capability, and resource");
+  }
+  const cryptoKey = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(grantBinding(ident, originN, kind, resourceN)));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function grantRowVerified(authorizer, row) {
+  if (!authorizer || !authorizer.key || !authorizer.id) return false;
+  if (row.authorizer !== authorizer.id) return false;
+  let expected = "";
+  try {
+    expected = await authorizerMac(authorizer.key, authorizer.id, row.origin, row.capability, row.resource);
+  } catch {
+    return false;
+  }
+  return macEqual(row.authorizer_mac, expected);
+}
+
+export async function capabilityDecision(grants, origin, kind, target, authorizer) {
+  const norm = GRANT_KINDS[String(kind || "").toLowerCase()] || "";
   const originN = originOf(origin);
   const targetS = String(target || "").trim();
   if (!norm || !originN || !targetS) return { ok: false, code: REFUSE, reason: "bad_grant" };
@@ -1402,11 +1487,16 @@ export function capabilityDecision(grants, origin, kind, target) {
   if (norm === "storage" && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "storage" };
   if (norm === "storage") return { ok: false, code: REFUSE, reason: "storage_outside_origin", origin: originN, kind: norm, target: targetS };
   if (norm === "fetch" && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "fetch" };
-  const grant = (grants || []).find((row) => {
-    if (row.origin !== originN || row.capability !== norm) return false;
+  let grant = null;
+  for (const row of grants || []) {
+    if (row.origin !== originN || row.capability !== norm) continue;
     const resource = row.resource;
-    return resource === targetS || resource === targetOrigin || resource === "*" || targetS.startsWith(String(resource).replace(/\/$/, "") + "/") || targetS === String(resource).replace(/\/$/, "");
-  });
+    const matches = resource === targetS || resource === targetOrigin || resource === "*" || targetS.startsWith(String(resource).replace(/\/$/, "") + "/") || targetS === String(resource).replace(/\/$/, "");
+    if (!matches) continue;
+    if (!(await grantRowVerified(authorizer, row))) continue;
+    grant = row;
+    break;
+  }
   if (norm === "fetch" && !grant) return { ok: false, code: REFUSE, reason: "cross_origin_not_granted", origin: originN, kind: norm, target: targetS };
   if (norm === "file" && !grant) return { ok: false, code: REFUSE, reason: "file_not_granted", origin: originN, kind: norm, target: targetS };
   if (norm === "network" && originN !== targetOrigin && !grant) {

@@ -22,7 +22,7 @@ from .sidenet import prepair
 from .sidenet import sidenet_status
 from .preview import preview_url, sanitize_url, scrub_html
 from .receipts import Ledger
-from .sandbox import CapabilitySandbox
+from .sandbox import CapabilitySandbox, payload_has_secret
 from .mesh import mesh_pointer
 from .meta import (
     AZMAIL,
@@ -105,11 +105,23 @@ def display_of(title: str, summary: str, fields: list[tuple[str, Any]] | None = 
 class Engine:
     """In-process AZBrowser engine. Ephemeral tabs; optional JSONL receipts."""
 
-    def __init__(self, ledger: Ledger | None = None, mesh: MeshDirectory | None = None) -> None:
+    def __init__(
+        self,
+        ledger: Ledger | None = None,
+        mesh: MeshDirectory | None = None,
+        *,
+        authorizer_key: bytes | str | None = None,
+        authorizer_id: str | None = None,
+    ) -> None:
         self.tabs = TabSession()
         self.ledger = ledger or Ledger()
         self.mesh = mesh if mesh is not None else directory_from_env()
-        self.sandbox = CapabilitySandbox(self.ledger)
+        self.sandbox = CapabilitySandbox(
+            self.ledger,
+            authorizer_key=authorizer_key,
+            authorizer_id=authorizer_id,
+            configure_from_env=authorizer_key is None and authorizer_id is None,
+        )
         self.island = False
         self.blocked: set[str] = set()
         self.hash_matches: dict[str, int] = {}
@@ -749,19 +761,44 @@ class Engine:
         return out
 
     def capability_grant(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if payload_has_secret(payload):
+            rec = self.ledger.append(
+                "capability_grant",
+                {"ok": False, "reason": "keys_must_stay_on_node", "keys_leave_node": False, "node_signature": None},
+                tab_id=self.tabs.active,
+            )
+            return {
+                "ok": False,
+                "code": "FG-GATE-REFUSE",
+                "reason": "keys_must_stay_on_node",
+                "receipt": rec,
+                "keys_leave_node": False,
+                "limitation": LIMITATION,
+                "display": display_of(
+                    "Blocked",
+                    "FG-GATE-REFUSE — keys_must_stay_on_node",
+                    [("reason", "keys_must_stay_on_node")],
+                ),
+            }
         out = self.sandbox.grant(
             str(payload.get("origin") or ""),
             str(payload.get("capability") or payload.get("kind") or ""),
             str(payload.get("resource") or payload.get("target") or ""),
             tab_id=self.tabs.active,
+            authorizer=str(payload.get("authorizer") or ""),
+            authorizer_mac=str(payload.get("authorizer_mac") or ""),
         )
         out["limitation"] = LIMITATION
         out["keys_leave_node"] = False
         if out.get("ok"):
             out["display"] = display_of(
                 "Capability grant",
-                "Grant recorded as a hash-chained receipt. The handle key stays on the local node.",
-                [("capability", (out.get("grant") or {}).get("capability")), ("receipt", out["receipt"]["hash"][:16])],
+                "AZ Browser verified the authorizer and recorded the grant. The handle key stays on the local node.",
+                [
+                    ("capability", (out.get("grant") or {}).get("capability")),
+                    ("authorizer", (out.get("grant") or {}).get("authorizer")),
+                    ("receipt", out["receipt"]["hash"][:16]),
+                ],
             )
         else:
             out["display"] = display_of("Blocked", f"FG-GATE-REFUSE — {out.get('reason')}", [("reason", out.get("reason"))])

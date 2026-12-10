@@ -32,7 +32,7 @@ qnm-node to connect. Cap-7 names are asked of AZNet when that package
 is installed. They are not public ICANN names. Mesh bytes must match a handle-key
 signature and a SHA-256 content hash (`FG-GATE-REFUSE` on mismatch).
 Mesh and local apps are default-deny for network, cross-origin,
-foreign storage, and files. Grants are hash-chained receipts. `.aziel`
+foreign storage, and files. Grants are hash-chained receipts bound to a verified authorizer HMAC. `.aziel`
 is not registered with ICANN. Ordinary browsers do not resolve it.
 Other `.az` names stay on normal DNS.
 The spec and the open alignment points are in
