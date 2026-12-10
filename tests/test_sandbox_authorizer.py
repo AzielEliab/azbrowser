@@ -34,16 +34,34 @@ def _engine(key: bytes | str | None = KEY, authorizer_id: str | None = "operator
     return Engine(Ledger(), authorizer_key=key, authorizer_id=authorizer_id)
 
 
-def _grant(eng: Engine, capability: str, resource: str, *, origin: str = ORIGIN, key: bytes = KEY, authorizer: str = "operator", mac: str | None = None):
-    return eng.capability_grant(
-        {
-            "origin": origin,
-            "capability": capability,
-            "resource": resource,
-            "authorizer": authorizer,
-            "authorizer_mac": authorizer_mac(key, authorizer, origin, capability, resource) if mac is None else mac,
-        }
-    )
+def _grant(
+    eng: Engine,
+    capability: str,
+    resource: str,
+    *,
+    origin: str = ORIGIN,
+    key: bytes = KEY,
+    authorizer: str = "operator",
+    mac: str | None = None,
+    expires: int | None = None,
+    allow_all: bool = False,
+):
+    payload = {
+        "origin": origin,
+        "capability": capability,
+        "resource": resource,
+        "authorizer": authorizer,
+        "authorizer_mac": (
+            authorizer_mac(key, authorizer, origin, capability, resource, expires=expires, allow_all=allow_all)
+            if mac is None
+            else mac
+        ),
+    }
+    if expires is not None:
+        payload["expires"] = expires
+    if allow_all:
+        payload["allow_all"] = True
+    return eng.capability_grant(payload)
 
 
 def test_sec_045_untrusted_page_cannot_grant_itself():
@@ -176,3 +194,92 @@ def test_sec_045_authorizer_key_comes_from_configuration(monkeypatch):
         {"origin": ORIGIN, "capability": "network", "resource": "https://tracker.example", "authorizer_mac": NETWORK_MAC}
     )
     assert refused["reason"] == "authorizer_unconfigured"
+
+
+def test_sec_045_scope_boundary_and_key_names():
+    eng = _engine()
+    docs = _grant(eng, "file", "/tmp/docs")
+    assert docs["ok"] is True
+    assert eng.capability_check({"origin": ORIGIN, "kind": "file", "target": "/tmp/docs/note.txt"})["ok"] is True
+    assert eng.capability_check({"origin": ORIGIN, "kind": "file", "target": "/tmp/docs/sub/../note.txt"})["ok"] is True
+    assert eng.capability_check(
+        {"origin": ORIGIN, "kind": "file", "target": "/tmp/docs/../../etc/passwd"}
+    )["reason"] == "file_not_granted"
+    assert eng.capability_check({"origin": ORIGIN, "kind": "file", "target": "/tmp/docsevil"})["reason"] == "file_not_granted"
+    assert eng.capability_check(
+        {"origin": ORIGIN, "kind": "file", "target": "docs/../../etc/passwd"}
+    )["reason"] == "file_not_granted"
+
+    fetch = _grant(eng, "fetch", "https://files.example/v1")
+    assert fetch["ok"] is True
+    assert eng.capability_check(
+        {"origin": ORIGIN, "kind": "fetch", "target": "https://files.example/v1/ok"}
+    )["ok"] is True
+    assert eng.capability_check(
+        {"origin": ORIGIN, "kind": "fetch", "target": "https://files.example/v1/../admin"}
+    )["reason"] == "cross_origin_not_granted"
+    assert eng.capability_check(
+        {"origin": ORIGIN, "kind": "fetch", "target": "https://files.example/v1evil"}
+    )["reason"] == "cross_origin_not_granted"
+
+    path = _grant(eng, "fetch", "/v1")
+    assert path["ok"] is True
+    assert eng.capability_check({"origin": ORIGIN, "kind": "fetch", "target": "/v1/ok"})["ok"] is True
+    assert eng.capability_check({"origin": ORIGIN, "kind": "fetch", "target": "/v1/../admin"})["reason"] == "cross_origin_not_granted"
+    assert eng.capability_check({"origin": ORIGIN, "kind": "fetch", "target": "/v1evil"})["reason"] == "cross_origin_not_granted"
+
+    star = _grant(eng, "file", "*")
+    assert star["ok"] is True
+    assert eng.capability_check({"origin": ORIGIN, "kind": "file", "target": "/tmp/docs/../../etc/passwd"})["reason"] == "file_not_granted"
+    assert eng.capability_check({"origin": ORIGIN, "kind": "file", "target": "/etc/passwd"})["reason"] == "file_not_granted"
+    star_fetch = _grant(eng, "fetch", "*")
+    assert star_fetch["ok"] is True
+    assert eng.capability_check(
+        {"origin": ORIGIN, "kind": "fetch", "target": "https://evil.example/admin"}
+    )["reason"] == "cross_origin_not_granted"
+
+    naked = authorizer_mac(KEY, "operator", ORIGIN, "file", "*")
+    widened = eng.capability_grant(
+        {
+            "origin": ORIGIN,
+            "capability": "file",
+            "resource": "*",
+            "allow_all": True,
+            "authorizer_mac": naked,
+        }
+    )
+    assert widened["reason"] == "unverified_authorizer"
+    opted = _grant(eng, "file", "*", allow_all=True)
+    assert opted["ok"] is True
+    assert opted["receipt"]["payload"]["allow_all"] is True
+    assert eng.capability_check({"origin": ORIGIN, "kind": "file", "target": "/etc/passwd"})["ok"] is True
+
+    expired = _grant(eng, "network", "https://files.example/v1", expires=1)
+    assert expired["reason"] == "grant_expired"
+    assert "AZ Browser" in expired["display"]["summary"]
+    assert eng.capability_check(
+        {"origin": ORIGIN, "kind": "network", "target": "https://files.example/v1/ok"}
+    )["reason"] == "network_not_granted"
+    current = _grant(eng, "network", "https://files.example/private", expires=2_000_000_000)
+    assert current["ok"] is True
+    assert eng.capability_check(
+        {"origin": ORIGIN, "kind": "network", "target": "https://files.example/private/item"}
+    )["ok"] is True
+    assert eng.capability_check(
+        {"origin": ORIGIN, "kind": "network", "target": "https://files.example/private/../admin"}
+    )["reason"] == "network_not_granted"
+
+    secret = "leaked-authorizer-material"
+    mac = authorizer_mac(KEY, "operator", ORIGIN, "file", "/tmp/docs")
+    for field in ("authorizerKey", "hmacKey", "apiKey", "key"):
+        out = eng.capability_grant(
+            {
+                "origin": ORIGIN,
+                "capability": "file",
+                "resource": "/tmp/docs",
+                "authorizer_mac": mac,
+                field: secret,
+            }
+        )
+        assert out["reason"] == "keys_must_stay_on_node"
+        assert secret not in json.dumps(out)

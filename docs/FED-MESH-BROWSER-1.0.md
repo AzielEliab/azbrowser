@@ -257,7 +257,22 @@ hex of at least 32 digits). The authorizer id defaults to `operator`
 `authorizer_unconfigured`. A bad or missing HMAC is
 `unverified_authorizer`. `capability_check` verifies the same HMAC
 again before it allows the request, so a hash chain alone does not
-prove who authorized the grant. The grant is still an append-only
+prove who authorized the grant.
+
+The local shell resolves file paths with `normpath` and, when absolute,
+`realpath`. The Worker resolves those paths lexically, because it has
+no filesystem `realpath`. Both then compare on a segment boundary: the
+target must equal the scope or begin with the scope plus `/`. A `..`
+segment that remains after that resolution is refused. URL paths,
+including fetch and network grants, drop dot segments the same way
+before that boundary check. A resource of `*` does not match
+every target. `allow_all: true` is an explicit opt-in, and it has to
+be inside the HMAC. Optional `expires` is a unix second inside the
+same HMAC; a past value is `grant_expired`. AZ Browser does not keep a
+nonce list, so the same unexpired HMAC can be presented again for that
+same scope until it expires. A grant with no `expires` does not expire.
+
+The grant is still an append-only
 `azbrowser.receipt` (`capability_grant`). The handle key is not the
 authorizer key and is not used here: `node_signature` is null and
 `keys_leave_node` is false. The grant request cannot supply the

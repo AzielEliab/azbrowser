@@ -126,6 +126,10 @@ _REASONS: dict[str, tuple[str, str]] = {
         "AZ Browser could not verify who authorized this grant, so it was refused.",
         "Send the grant with an HMAC from the configured authorizer. A page cannot grant itself access.",
     ),
+    "grant_expired": (
+        "AZ Browser refused this grant because its expiry has passed.",
+        "Ask the authorizer for a grant that is still current.",
+    ),
     "bad_island": (
         "Island mode needs true or false.",
         "Send enabled true to leave the mesh, or false to rejoin. Local apps and the ordinary web stay available either way.",

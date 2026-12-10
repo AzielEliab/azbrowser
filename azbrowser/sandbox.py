@@ -19,8 +19,9 @@ import hmac
 import json
 import os
 import re
+import time
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .names import REFUSE
 from .receipts import Ledger
@@ -61,9 +62,22 @@ GRANT_SECRET_FIELDS = frozenset(
         "secret",
         "authorizer_key",
         "authorizer_secret",
+        "authorizerkey",
         "hmac_key",
+        "hmackey",
+        "api_key",
+        "apikey",
+        "key",
     }
 )
+
+
+def _field_names(key: str) -> set[str]:
+    text = str(key).strip()
+    folded = text.lower().replace("-", "_")
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", text).lower().replace("-", "_")
+    compact = folded.replace("_", "")
+    return {folded, snake, compact}
 
 
 def _origin_of(target: str) -> str:
@@ -87,8 +101,7 @@ def payload_has_secret(payload: dict[str, Any] | None) -> bool:
     if not isinstance(payload, dict):
         return False
     for key in payload:
-        norm = str(key).lower().replace("-", "_")
-        if norm in GRANT_SECRET_FIELDS:
+        if _field_names(key) & GRANT_SECRET_FIELDS:
             return True
     return False
 
@@ -119,29 +132,61 @@ def parse_authorizer_id(raw: str | None) -> str:
     return text
 
 
-def grant_binding(authorizer: str, origin: str, capability: str, resource: str) -> str:
-    """Canonical bytes the authorizer HMAC covers. Already-normalized fields."""
-    return json.dumps(
-        {
-            "authorizer": authorizer,
-            "capability": capability,
-            "origin": origin,
-            "product": "AZ Browser",
-            "resource": resource,
-            "v": 1,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
+def grant_binding(
+    authorizer: str,
+    origin: str,
+    capability: str,
+    resource: str,
+    *,
+    expires: int | None = None,
+    allow_all: bool = False,
+) -> str:
+    """Canonical bytes the authorizer HMAC covers. Already-normalized fields.
+
+    ``allow_all`` and ``expires`` are omitted unless the authorizer set them,
+    so a grant without those fields keeps the same binding.
+    """
+    body: dict[str, Any] = {
+        "authorizer": authorizer,
+        "capability": capability,
+        "origin": origin,
+        "product": "AZ Browser",
+        "resource": resource,
+        "v": 1,
+    }
+    if allow_all:
+        body["allow_all"] = True
+    if expires is not None:
+        body["expires"] = int(expires)
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def _mac_hex(key: bytes, authorizer: str, origin: str, capability: str, resource: str) -> str:
-    msg = grant_binding(authorizer, origin, capability, resource).encode("utf-8")
+def _mac_hex(
+    key: bytes,
+    authorizer: str,
+    origin: str,
+    capability: str,
+    resource: str,
+    *,
+    expires: int | None = None,
+    allow_all: bool = False,
+) -> str:
+    msg = grant_binding(
+        authorizer, origin, capability, resource, expires=expires, allow_all=allow_all
+    ).encode("utf-8")
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
-def authorizer_mac(key: bytes | str, authorizer: str, origin: str, capability: str, resource: str) -> str:
+def authorizer_mac(
+    key: bytes | str,
+    authorizer: str,
+    origin: str,
+    capability: str,
+    resource: str,
+    *,
+    expires: int | None = None,
+    allow_all: bool = False,
+) -> str:
     """HMAC-SHA256 for one grant. Callers hold the key. AZ Browser only checks it."""
     raw = parse_authorizer_key(key)
     if raw is None:
@@ -154,15 +199,135 @@ def authorizer_mac(key: bytes | str, authorizer: str, origin: str, capability: s
     ident = parse_authorizer_id(authorizer)
     if not origin_n or not resource_n or not ident:
         raise ValueError("authorizer, origin, and resource are required")
-    return _mac_hex(raw, ident, origin_n, kind, resource_n)
+    return _mac_hex(raw, ident, origin_n, kind, resource_n, expires=expires, allow_all=allow_all)
 
 
-def mac_matches(key: bytes, authorizer: str, origin: str, capability: str, resource: str, presented: str) -> bool:
-    expected = _mac_hex(key, authorizer, origin, capability, resource)
+def mac_matches(
+    key: bytes,
+    authorizer: str,
+    origin: str,
+    capability: str,
+    resource: str,
+    presented: str,
+    *,
+    expires: int | None = None,
+    allow_all: bool = False,
+) -> bool:
+    expected = _mac_hex(
+        key, authorizer, origin, capability, resource, expires=expires, allow_all=allow_all
+    )
     got = str(presented or "").strip().lower()
     if len(got) != len(expected):
         return False
     return hmac.compare_digest(got, expected)
+
+
+def _dotdot_left(path: str) -> bool:
+    return any(part == ".." for part in str(path).split("/"))
+
+
+def normalize_file_path(value: str) -> str | None:
+    """Lexical normpath, then realpath for absolute paths.
+
+    A ``..`` segment that is still present after that is refused. Callers
+    compare the result with a segment boundary.
+    """
+    text = unquote(str(value or "").strip())
+    if not text or "\x00" in text:
+        return None
+    lexical = os.path.normpath(text)
+    if os.path.isabs(lexical):
+        resolved = os.path.realpath(lexical)
+    else:
+        resolved = lexical
+    if not resolved or resolved == "." or _dotdot_left(resolved):
+        return None
+    return resolved
+
+
+def file_within(scope: str, target: str) -> bool:
+    """True when ``target`` is ``scope`` or a child path, after resolution."""
+    left = normalize_file_path(scope)
+    right = normalize_file_path(target)
+    if left is None or right is None:
+        return False
+    if left == right:
+        return True
+    prefix = left.rstrip("/")
+    if not prefix:
+        return False
+    return right.startswith(prefix + "/")
+
+
+def collapse_url_path(path: str) -> str | None:
+    """Resolve ``.`` and ``..`` in a URL path. ``..`` above the root is refused."""
+    raw = unquote(str(path or "/"))
+    if "\x00" in raw:
+        return None
+    parts: list[str] = []
+    for seg in raw.split("/"):
+        if seg in {"", "."}:
+            continue
+        if seg == "..":
+            if not parts:
+                return None
+            parts.pop()
+            continue
+        parts.append(seg)
+    collapsed = "/" + "/".join(parts)
+    if _dotdot_left(collapsed):
+        return None
+    return collapsed
+
+
+def url_scope(value: str) -> tuple[str, str] | None:
+    """Return ``(origin, path)``. An empty URL path is the origin root ``/``."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if "://" not in text:
+        path = collapse_url_path(text if text.startswith("/") else "/" + text)
+        if path is None:
+            return None
+        return ("", path)
+    path = collapse_url_path(urlparse(text).path or "/")
+    if path is None:
+        return None
+    return (_origin_of(text), path)
+
+
+def url_within(scope: str, target: str) -> bool:
+    """True when ``target`` is inside the URL path scope, after dot-segment removal."""
+    left = url_scope(scope)
+    right = url_scope(target)
+    if left is None or right is None or left[0] != right[0]:
+        return False
+    if left[1] == "/":
+        return True
+    if left[1] == right[1]:
+        return True
+    prefix = left[1].rstrip("/")
+    return bool(prefix) and right[1].startswith(prefix + "/")
+
+
+def parse_expires(value: Any) -> int | None:
+    """Unix seconds, or None when the grant does not expire. Bad values raise."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("expires")
+    if value < 0 or value > 4_000_000_000:
+        raise ValueError("expires")
+    return value
+
+
+def scope_covers(kind: str, resource: str, target: str, *, allow_all: bool = False) -> bool:
+    """Whether a verified grant covers ``target``. ``*`` is not a wildcard."""
+    if allow_all:
+        return True
+    if kind == "file":
+        return file_within(resource, target)
+    return url_within(resource, target)
 
 
 class CapabilitySandbox:
@@ -239,12 +404,19 @@ class CapabilitySandbox:
         tab_id: str | None = None,
         authorizer: str | None = None,
         authorizer_mac: str | None = None,
+        expires: Any = None,
+        allow_all: bool = False,
     ) -> dict[str, Any]:
         kind = _KINDS.get(str(capability or "").strip().lower())
         origin_n = _origin_of(origin)
         resource_n = str(resource or "").strip()
         if not kind or not origin_n or not resource_n:
             return self._refuse_grant("bad_grant", origin_n, tab_id=tab_id)
+        try:
+            expires_n = parse_expires(expires)
+        except ValueError:
+            return self._refuse_grant("bad_grant", origin_n, capability=kind, resource=resource_n, tab_id=tab_id)
+        allow_all_n = allow_all is True
         if not self._configured():
             return self._refuse_grant(
                 "authorizer_unconfigured",
@@ -263,6 +435,8 @@ class CapabilitySandbox:
             kind,
             resource_n,
             str(authorizer_mac or ""),
+            expires=expires_n,
+            allow_all=allow_all_n,
         ):
             return self._refuse_grant(
                 "unverified_authorizer",
@@ -272,28 +446,40 @@ class CapabilitySandbox:
                 authorizer=claimed,
                 tab_id=tab_id,
             )
+        if expires_n is not None and expires_n <= int(time.time()):
+            return self._refuse_grant(
+                "grant_expired",
+                origin_n,
+                capability=kind,
+                resource=resource_n,
+                authorizer=claimed,
+                tab_id=tab_id,
+            )
         mac_norm = str(authorizer_mac or "").strip().lower()
-        rec = self.ledger.append(
-            "capability_grant",
-            {
-                "origin": origin_n,
-                "capability": kind,
-                "resource": resource_n,
-                "authorizer": self.authorizer_id,
-                "authorizer_verified": True,
-                "authorizer_mac": mac_norm,
-                "keys_leave_node": False,
-                "node_signature": None,
-                "note": _GRANT_NOTE,
-            },
-            tab_id=tab_id,
-        )
+        body: dict[str, Any] = {
+            "origin": origin_n,
+            "capability": kind,
+            "resource": resource_n,
+            "authorizer": self.authorizer_id,
+            "authorizer_verified": True,
+            "authorizer_mac": mac_norm,
+            "keys_leave_node": False,
+            "node_signature": None,
+            "note": _GRANT_NOTE,
+        }
+        if allow_all_n:
+            body["allow_all"] = True
+        if expires_n is not None:
+            body["expires"] = expires_n
+        rec = self.ledger.append("capability_grant", body, tab_id=tab_id)
         row = {
             "origin": origin_n,
             "capability": kind,
             "resource": resource_n,
             "authorizer": self.authorizer_id,
             "authorizer_mac": mac_norm,
+            "allow_all": allow_all_n,
+            "expires": expires_n,
             "receipt": rec,
         }
         self.grants.append(row)
@@ -315,6 +501,9 @@ class CapabilitySandbox:
             return False
         if row.get("authorizer") != self.authorizer_id:
             return False
+        expires = row.get("expires")
+        if expires is not None and (not isinstance(expires, int) or isinstance(expires, bool) or expires <= int(time.time())):
+            return False
         return mac_matches(
             self.authorizer_key,
             self.authorizer_id,
@@ -322,20 +511,18 @@ class CapabilitySandbox:
             str(row.get("capability") or ""),
             str(row.get("resource") or ""),
             str(row.get("authorizer_mac") or ""),
+            expires=expires if isinstance(expires, int) and not isinstance(expires, bool) else None,
+            allow_all=row.get("allow_all") is True,
         )
 
     def _match(self, origin: str, kind: str, target: str) -> dict[str, Any] | None:
         origin_n = _origin_of(origin)
-        target_origin = _origin_of(target)
         for row in self.grants:
             if row["origin"] != origin_n or row["capability"] != kind:
                 continue
             if not self._row_verified(row):
                 continue
-            resource = row["resource"]
-            if resource in {target, target_origin, "*"}:
-                return row
-            if target.startswith(resource.rstrip("/") + "/") or target == resource.rstrip("/"):
+            if scope_covers(kind, str(row.get("resource") or ""), target, allow_all=row.get("allow_all") is True):
                 return row
         return None
 

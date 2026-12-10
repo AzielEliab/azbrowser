@@ -787,6 +787,8 @@ class Engine:
             tab_id=self.tabs.active,
             authorizer=str(payload.get("authorizer") or ""),
             authorizer_mac=str(payload.get("authorizer_mac") or ""),
+            expires=payload.get("expires"),
+            allow_all=payload.get("allow_all") is True,
         )
         out["limitation"] = LIMITATION
         out["keys_leave_node"] = False

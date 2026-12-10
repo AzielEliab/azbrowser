@@ -1396,13 +1396,22 @@ const GRANT_KINDS = { network: "network", net: "network", fetch: "fetch", cross_
 const GRANT_SECRET = new Set([
   "private_key", "privatekey", "secret_key", "secretkey", "signing_key", "signingkey",
   "seed", "priv", "privkey", "ed25519_secret", "sk", "secret",
-  "authorizer_key", "authorizer_secret", "hmac_key",
+  "authorizer_key", "authorizer_secret", "authorizerkey",
+  "hmac_key", "hmackey", "api_key", "apikey", "key",
 ]);
 const AUTHORIZER_ID = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,78}[A-Za-z0-9])?$/;
 
+function fieldNames(key) {
+  const text = String(key).trim();
+  const folded = text.toLowerCase().replace(/-/g, "_");
+  const snake = text.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().replace(/-/g, "_");
+  const compact = folded.replace(/_/g, "");
+  return [folded, snake, compact];
+}
+
 export function grantPayloadHasSecret(payload) {
   if (!payload || typeof payload !== "object") return false;
-  return Object.keys(payload).some((key) => GRANT_SECRET.has(String(key).toLowerCase().replace(/-/g, "_")));
+  return Object.keys(payload).some((key) => fieldNames(key).some((name) => GRANT_SECRET.has(name)));
 }
 
 export function parseAuthorizerKey(raw) {
@@ -1423,15 +1432,115 @@ export function parseAuthorizerId(raw) {
   return AUTHORIZER_ID.test(text) ? text : "";
 }
 
-export function grantBinding(authorizer, origin, capability, resource) {
-  return canonical({
+export function grantBinding(authorizer, origin, capability, resource, extra = {}) {
+  const body = {
     authorizer,
     capability,
     origin,
     product: "AZ Browser",
     resource,
     v: 1,
-  });
+  };
+  if (extra && extra.allow_all === true) body.allow_all = true;
+  if (extra && Number.isInteger(extra.expires)) body.expires = extra.expires;
+  return canonical(body);
+}
+
+function unquotePath(value) {
+  try {
+    return decodeURIComponent(String(value ?? "").replace(/\+/g, "%20"));
+  } catch {
+    return null;
+  }
+}
+
+function dotdotLeft(path) {
+  return String(path).split("/").some((part) => part === "..");
+}
+
+export function normalizeFilePath(value) {
+  const text = unquotePath(value);
+  if (text == null || !text.trim() || text.includes("\0")) return null;
+  const absolute = text.startsWith("/");
+  const parts = [];
+  for (const seg of text.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (!parts.length) {
+        if (absolute) continue;
+        return null;
+      }
+      parts.pop();
+      continue;
+    }
+    parts.push(seg);
+  }
+  const resolved = (absolute ? "/" : "") + parts.join("/");
+  if (!resolved || resolved === "." || dotdotLeft(resolved)) return null;
+  return resolved;
+}
+
+export function fileWithin(scope, target) {
+  const left = normalizeFilePath(scope);
+  const right = normalizeFilePath(target);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const prefix = left.replace(/\/$/, "");
+  if (!prefix) return false;
+  return right.startsWith(prefix + "/");
+}
+
+export function collapseUrlPath(path) {
+  const raw = unquotePath(path || "/");
+  if (raw == null || raw.includes("\0")) return null;
+  const parts = [];
+  for (const seg of raw.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (!parts.length) return null;
+      parts.pop();
+      continue;
+    }
+    parts.push(seg);
+  }
+  const collapsed = "/" + parts.join("/");
+  if (dotdotLeft(collapsed)) return null;
+  return collapsed;
+}
+
+export function urlScope(value) {
+  const text = String(value || "").trim();
+  if (!text) return null;
+  if (!text.includes("://")) {
+    const path = collapseUrlPath(text.startsWith("/") ? text : "/" + text);
+    if (path == null) return null;
+    return ["", path];
+  }
+  const path = collapseUrlPath(new URL(text).pathname || "/");
+  if (path == null) return null;
+  return [originOf(text), path];
+}
+
+export function urlWithin(scope, target) {
+  let left;
+  let right;
+  try {
+    left = urlScope(scope);
+    right = urlScope(target);
+  } catch {
+    return false;
+  }
+  if (!left || !right || left[0] !== right[0]) return false;
+  if (left[1] === "/") return true;
+  if (left[1] === right[1]) return true;
+  const prefix = left[1].replace(/\/$/, "");
+  return Boolean(prefix) && right[1].startsWith(prefix + "/");
+}
+
+export function scopeCovers(kind, resource, target, allowAll = false) {
+  if (allowAll === true) return true;
+  if (kind === "file") return fileWithin(resource, target);
+  return urlWithin(resource, target);
 }
 
 function macEqual(presented, expected) {
@@ -1443,16 +1552,16 @@ function macEqual(presented, expected) {
   return diff === 0;
 }
 
-export async function authorizerMacMatches(key, authorizer, origin, capability, resource, presented) {
+export async function authorizerMacMatches(key, authorizer, origin, capability, resource, presented, extra = {}) {
   try {
-    const expected = await authorizerMac(key, authorizer, origin, capability, resource);
+    const expected = await authorizerMac(key, authorizer, origin, capability, resource, extra);
     return macEqual(presented, expected);
   } catch {
     return false;
   }
 }
 
-export async function authorizerMac(key, authorizer, origin, capability, resource) {
+export async function authorizerMac(key, authorizer, origin, capability, resource, extra = {}) {
   const raw = parseAuthorizerKey(key);
   const kind = GRANT_KINDS[String(capability || "").trim().toLowerCase()] || "";
   const originN = originOf(origin);
@@ -1462,16 +1571,24 @@ export async function authorizerMac(key, authorizer, origin, capability, resourc
     throw new Error("authorizer mac needs a key, authorizer, origin, capability, and resource");
   }
   const cryptoKey = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const sig = await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(grantBinding(ident, originN, kind, resourceN)));
+  const sig = await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(grantBinding(ident, originN, kind, resourceN, extra)));
   return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function grantExtra(row) {
+  const extra = {};
+  if (row && row.allow_all === true) extra.allow_all = true;
+  if (row && Number.isInteger(row.expires)) extra.expires = row.expires;
+  return extra;
 }
 
 async function grantRowVerified(authorizer, row) {
   if (!authorizer || !authorizer.key || !authorizer.id) return false;
   if (row.authorizer !== authorizer.id) return false;
+  if (Number.isInteger(row.expires) && row.expires <= Math.floor(Date.now() / 1000)) return false;
   let expected = "";
   try {
-    expected = await authorizerMac(authorizer.key, authorizer.id, row.origin, row.capability, row.resource);
+    expected = await authorizerMac(authorizer.key, authorizer.id, row.origin, row.capability, row.resource, grantExtra(row));
   } catch {
     return false;
   }
@@ -1490,9 +1607,7 @@ export async function capabilityDecision(grants, origin, kind, target, authorize
   let grant = null;
   for (const row of grants || []) {
     if (row.origin !== originN || row.capability !== norm) continue;
-    const resource = row.resource;
-    const matches = resource === targetS || resource === targetOrigin || resource === "*" || targetS.startsWith(String(resource).replace(/\/$/, "") + "/") || targetS === String(resource).replace(/\/$/, "");
-    if (!matches) continue;
+    if (!scopeCovers(norm, row.resource, targetS, row.allow_all === true)) continue;
     if (!(await grantRowVerified(authorizer, row))) continue;
     grant = row;
     break;

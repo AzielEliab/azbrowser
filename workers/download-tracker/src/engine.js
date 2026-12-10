@@ -1109,12 +1109,26 @@ async function dispatchInner(op, payload, sessionId) {
     const supplied = String((payload && payload.authorizer) || "").trim();
     const claimed = supplied ? parseAuthorizerId(supplied) : authorizer.id;
     const presented = String((payload && payload.authorizer_mac) || "").trim().toLowerCase();
-    const macOk = claimed === authorizer.id && await authorizerMacMatches(authorizer.key, authorizer.id, origin, kind, resource, presented);
+    const expiresRaw = payload ? payload.expires : undefined;
+    const expires = expiresRaw == null || expiresRaw === "" ? null : (typeof expiresRaw === "number" && Number.isInteger(expiresRaw) && expiresRaw >= 0 && expiresRaw <= 4000000000 ? expiresRaw : "bad");
+    if (expires === "bad") {
+      const rec = await appendReceipt(session, "capability_grant", { ok: false, reason: "bad_grant", origin, capability: kind, resource });
+      return { ok: false, code: "FG-GATE-REFUSE", reason: "bad_grant", receipt: rec, session_id: session.id, limitation: LIMITATION, display: displayOf("Blocked", "FG-GATE-REFUSE — bad_grant", [["reason", "bad_grant"]]) };
+    }
+    const allowAll = payload && payload.allow_all === true;
+    const extra = {};
+    if (allowAll) extra.allow_all = true;
+    if (expires != null) extra.expires = expires;
+    const macOk = claimed === authorizer.id && await authorizerMacMatches(authorizer.key, authorizer.id, origin, kind, resource, presented, extra);
     if (!macOk) {
       const rec = await appendReceipt(session, "capability_grant", { ok: false, reason: "unverified_authorizer", origin, capability: kind, resource, authorizer: claimed, keys_leave_node: false, node_signature: null });
       return { ok: false, code: "FG-GATE-REFUSE", reason: "unverified_authorizer", receipt: rec, keys_leave_node: false, session_id: session.id, limitation: LIMITATION, display: displayOf("Blocked", "FG-GATE-REFUSE — unverified_authorizer", [["reason", "unverified_authorizer"]]) };
     }
-    const rec = await appendReceipt(session, "capability_grant", {
+    if (expires != null && expires <= Math.floor(Date.now() / 1000)) {
+      const rec = await appendReceipt(session, "capability_grant", { ok: false, reason: "grant_expired", origin, capability: kind, resource, authorizer: claimed, expires, keys_leave_node: false, node_signature: null });
+      return { ok: false, code: "FG-GATE-REFUSE", reason: "grant_expired", receipt: rec, keys_leave_node: false, session_id: session.id, limitation: LIMITATION, display: displayOf("Blocked", "FG-GATE-REFUSE — grant_expired", [["reason", "grant_expired"]]) };
+    }
+    const recorded = {
       origin,
       capability: kind,
       resource,
@@ -1124,8 +1138,11 @@ async function dispatchInner(op, payload, sessionId) {
       keys_leave_node: false,
       node_signature: null,
       note: "AZ Browser verified the authorizer for this grant. The hash chain records it. The handle key stays on the local node.",
-    });
-    session.grants.push({ origin, capability: kind, resource, authorizer: authorizer.id, authorizer_mac: presented, receipt: rec });
+    };
+    if (allowAll) recorded.allow_all = true;
+    if (expires != null) recorded.expires = expires;
+    const rec = await appendReceipt(session, "capability_grant", recorded);
+    session.grants.push({ origin, capability: kind, resource, authorizer: authorizer.id, authorizer_mac: presented, allow_all: allowAll, expires, receipt: rec });
     return {
       ok: true,
       grant: { origin, capability: kind, resource, authorizer: authorizer.id },
