@@ -5,8 +5,8 @@
  */
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
-import { dispatch, setMeshLedger } from "../workers/download-tracker/src/engine.js";
-import { canonical, classifyDestination, engineDigestFor, meshRelayBases, pullRelayName, pullRelayNames, setRelayReadImpl, sha256Hex, witnessMessage, DEFAULT_RELAY_ORIGIN } from "../workers/download-tracker/src/mesh-browser.js";
+import { dispatch, getSession, setGrantAuthorizer, setMeshLedger } from "../workers/download-tracker/src/engine.js";
+import { authorizerMac, canonical, classifyDestination, engineDigestFor, grantBinding, meshRelayBases, pullRelayName, pullRelayNames, setRelayReadImpl, sha256Hex, witnessMessage, DEFAULT_RELAY_ORIGIN } from "../workers/download-tracker/src/mesh-browser.js";
 import { createHash } from "node:crypto";
 
 const PAGE = "<h1>Library</h1><p>Local-first shelf.</p>";
@@ -160,17 +160,171 @@ assert.equal(unsignedOut.reason, "unsigned_module");
 
 setMeshLedger([record]);
 const origin = "aziel://library";
-const blocked = await dispatch("capability_check", { origin, kind: "network", target: "https://tracker.example/pixel" }, "cap-sess");
+const authorizerKey = "test-authorizer-key!";
+const networkMac = "830cf01a24b50786e85d964054fe37f1230c2772a74c5244c509bb9c1fb0790e";
+assert.equal(
+  grantBinding("operator", origin, "network", "https://tracker.example"),
+  '{"authorizer":"operator","capability":"network","origin":"aziel://library","product":"AZ Browser","resource":"https://tracker.example","v":1}',
+);
+assert.equal(await authorizerMac(authorizerKey, "operator", origin, "network", "https://tracker.example"), networkMac);
+
+const unconfigured = await dispatch("capability_grant", { origin, capability: "file", resource: "/tmp/secret.txt" }, "cap-sess");
+assert.equal(unconfigured.ok, false);
+assert.equal(unconfigured.code, "FG-GATE-REFUSE");
+assert.equal(unconfigured.reason, "authorizer_unconfigured");
+assert.match(unconfigured.display.summary, /AZ Browser/);
+assert.equal(unconfigured.receipt.payload.node_signature, null);
+const fileBlocked = await dispatch("capability_check", { origin, kind: "file", target: "/tmp/secret.txt" }, unconfigured.session_id);
+assert.equal(fileBlocked.reason, "file_not_granted");
+const crossBlocked = await dispatch("capability_check", { origin, kind: "fetch", target: "https://evil.example/x" }, unconfigured.session_id);
+assert.equal(crossBlocked.reason, "cross_origin_not_granted");
+
+setGrantAuthorizer({ key: authorizerKey, id: "operator" });
+const unverified = await dispatch("capability_grant", { origin, capability: "file", resource: "/tmp/secret.txt" }, unconfigured.session_id);
+assert.equal(unverified.reason, "unverified_authorizer");
+assert.match(unverified.display.summary, /AZ Browser/);
+assert.equal((await dispatch("capability_check", { origin, kind: "file", target: "/tmp/secret.txt" }, unconfigured.session_id)).reason, "file_not_granted");
+
+const blocked = await dispatch("capability_check", { origin, kind: "network", target: "https://tracker.example/pixel" }, unconfigured.session_id);
 assert.equal(blocked.code, "FG-GATE-REFUSE");
 assert.equal(blocked.reason, "network_not_granted");
-const grant = await dispatch("capability_grant", { origin, capability: "network", resource: "https://tracker.example" }, blocked.session_id);
+const grant = await dispatch("capability_grant", {
+  origin,
+  capability: "network",
+  resource: "https://tracker.example",
+  authorizer_mac: networkMac,
+}, blocked.session_id);
 assert.equal(grant.ok, true);
+assert.equal(grant.authorizer_verified, true);
+assert.equal(grant.grant.authorizer, "operator");
 assert.equal(grant.receipt.action, "capability_grant");
+assert.equal(grant.receipt.payload.node_signature, null);
 assert.equal(grant.keys_leave_node, false);
+assert.equal(JSON.stringify(grant).includes(authorizerKey), false);
 const allowed = await dispatch("capability_check", { origin, kind: "network", target: "https://tracker.example/pixel" }, blocked.session_id);
 assert.equal(allowed.ok, true);
 assert.equal(allowed.receipt.hash, grant.receipt.hash);
 assert.equal(allowed.receipt.action, "capability_grant");
+const session = getSession(blocked.session_id);
+session.grants.push({
+  origin,
+  capability: "file",
+  resource: "/tmp/secret.txt",
+  authorizer: "operator",
+  authorizer_mac: "0".repeat(64),
+  receipt: { hash: "dead", action: "capability_grant" },
+});
+assert.equal((await dispatch("capability_check", { origin, kind: "file", target: "/tmp/secret.txt" }, blocked.session_id)).reason, "file_not_granted");
+const fileMac = await authorizerMac(authorizerKey, "operator", origin, "file", "/tmp/secret.txt");
+const fileGrant = await dispatch("capability_grant", {
+  origin,
+  capability: "file",
+  resource: "/tmp/secret.txt",
+  authorizer_mac: fileMac,
+}, blocked.session_id);
+assert.equal(fileGrant.ok, true);
+assert.equal((await dispatch("capability_check", { origin, kind: "file", target: "/tmp/secret.txt" }, blocked.session_id)).ok, true);
+assert.equal((await dispatch("capability_check", { origin, kind: "fetch", target: "https://other.example/a" }, blocked.session_id)).reason, "cross_origin_not_granted");
+
+const scopeOrigin = "aziel://library";
+const docsMac = await authorizerMac(authorizerKey, "operator", scopeOrigin, "file", "/tmp/docs");
+const docs = await dispatch("capability_grant", {
+  origin: scopeOrigin,
+  capability: "file",
+  resource: "/tmp/docs",
+  authorizer_mac: docsMac,
+}, "scope-sess");
+assert.equal(docs.ok, true);
+const sid = docs.session_id;
+async function check(kind, target) {
+  return dispatch("capability_check", { origin: scopeOrigin, kind, target }, sid);
+}
+assert.equal((await check("file", "/tmp/docs/note.txt")).ok, true);
+assert.equal((await check("file", "/tmp/docs/sub/../note.txt")).ok, true);
+assert.equal((await check("file", "/tmp/docs/../../etc/passwd")).reason, "file_not_granted");
+assert.equal((await check("file", "/tmp/docsevil")).reason, "file_not_granted");
+assert.equal((await check("file", "docs/../../etc/passwd")).reason, "file_not_granted");
+
+const fetchMac = await authorizerMac(authorizerKey, "operator", scopeOrigin, "fetch", "https://files.example/v1");
+const fetchGrant = await dispatch("capability_grant", {
+  origin: scopeOrigin,
+  capability: "fetch",
+  resource: "https://files.example/v1",
+  authorizer_mac: fetchMac,
+}, sid);
+assert.equal(fetchGrant.ok, true);
+assert.equal((await check("fetch", "https://files.example/v1/ok")).ok, true);
+assert.equal((await check("fetch", "https://files.example/v1/../admin")).reason, "cross_origin_not_granted");
+assert.equal((await check("fetch", "https://files.example/v1evil")).reason, "cross_origin_not_granted");
+
+const pathMac = await authorizerMac(authorizerKey, "operator", scopeOrigin, "fetch", "/v1");
+assert.equal((await dispatch("capability_grant", {
+  origin: scopeOrigin, capability: "fetch", resource: "/v1", authorizer_mac: pathMac,
+}, sid)).ok, true);
+assert.equal((await check("fetch", "/v1/ok")).ok, true);
+assert.equal((await check("fetch", "/v1/../admin")).reason, "cross_origin_not_granted");
+assert.equal((await check("fetch", "/v1evil")).reason, "cross_origin_not_granted");
+
+const starMac = await authorizerMac(authorizerKey, "operator", scopeOrigin, "file", "*");
+assert.equal((await dispatch("capability_grant", {
+  origin: scopeOrigin, capability: "file", resource: "*", authorizer_mac: starMac,
+}, sid)).ok, true);
+assert.equal((await check("file", "/tmp/docs/../../etc/passwd")).reason, "file_not_granted");
+assert.equal((await check("file", "/etc/passwd")).reason, "file_not_granted");
+const starFetch = await authorizerMac(authorizerKey, "operator", scopeOrigin, "fetch", "*");
+assert.equal((await dispatch("capability_grant", {
+  origin: scopeOrigin, capability: "fetch", resource: "*", authorizer_mac: starFetch,
+}, sid)).ok, true);
+assert.equal((await check("fetch", "https://evil.example/admin")).reason, "cross_origin_not_granted");
+
+const widened = await dispatch("capability_grant", {
+  origin: scopeOrigin,
+  capability: "file",
+  resource: "*",
+  allow_all: true,
+  authorizer_mac: starMac,
+}, sid);
+assert.equal(widened.reason, "unverified_authorizer");
+const allMac = await authorizerMac(authorizerKey, "operator", scopeOrigin, "file", "*", { allow_all: true });
+const opted = await dispatch("capability_grant", {
+  origin: scopeOrigin,
+  capability: "file",
+  resource: "*",
+  allow_all: true,
+  authorizer_mac: allMac,
+}, "opt-in-sess");
+assert.equal(opted.ok, true);
+assert.equal(opted.receipt.payload.allow_all, true);
+assert.equal((await dispatch("capability_check", {
+  origin: scopeOrigin, kind: "file", target: "/etc/passwd",
+}, opted.session_id)).ok, true);
+
+const expiredMac = await authorizerMac(authorizerKey, "operator", scopeOrigin, "network", "https://files.example/v1", { expires: 1 });
+const expired = await dispatch("capability_grant", {
+  origin: scopeOrigin,
+  capability: "network",
+  resource: "https://files.example/v1",
+  expires: 1,
+  authorizer_mac: expiredMac,
+}, sid);
+assert.equal(expired.reason, "grant_expired");
+assert.match(expired.display.summary, /AZ Browser/);
+assert.equal((await check("network", "https://files.example/v1/ok")).reason, "network_not_granted");
+
+const secret = "leaked-authorizer-material";
+for (const field of ["authorizerKey", "hmacKey", "apiKey", "key"]) {
+  const body = {
+    origin: scopeOrigin,
+    capability: "file",
+    resource: "/tmp/docs",
+    authorizer_mac: docsMac,
+  };
+  body[field] = secret;
+  const out = await dispatch("capability_grant", body, sid);
+  assert.equal(out.reason, "keys_must_stay_on_node", field);
+  assert.equal(JSON.stringify(out).includes(secret), false, field);
+}
+setGrantAuthorizer(null);
 
 const app = await dispatch("local_app", { slug: "notes", source: "qnm", content: "<p>on this drive</p>" }, "local-sess");
 assert.equal(app.ok, true);

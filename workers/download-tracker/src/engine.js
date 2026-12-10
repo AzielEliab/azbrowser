@@ -10,6 +10,12 @@ import {
   NAME_MIN_AGE_SECONDS,
   NAME_MIN_WITNESSES,
   capabilityDecision,
+  grantPayloadHasSecret,
+  authorizerMacMatches,
+  parseAuthorizerKey,
+  parseAuthorizerId,
+  parseExpiresToken,
+  REPLAY_LIMIT,
   classifyDestination,
   designRemotePage,
   localTrust,
@@ -219,6 +225,22 @@ function newTab(title) {
     index: 0,
     kind: "newtab",
   };
+}
+
+let configuredAuthorizer = null;
+
+export function setGrantAuthorizer(next) {
+  if (!next) {
+    configuredAuthorizer = null;
+    return;
+  }
+  const key = parseAuthorizerKey(next.key != null ? next.key : next);
+  const id = parseAuthorizerId(next.id != null && String(next.id).trim() !== "" ? next.id : "operator");
+  configuredAuthorizer = key && id ? { key, id } : null;
+}
+
+export function grantAuthorizer() {
+  return configuredAuthorizer;
 }
 
 export function createSession() {
@@ -658,6 +680,7 @@ async function finishLocal(session, classified, payload) {
 }
 
 async function dispatchInner(op, payload, sessionId) {
+  const authorizer = grantAuthorizer();
   const name = ALIASES[op] || op;
   const session = getSession(sessionId || (payload && payload.session_id));
   if (!OPS.includes(name) && !OPS.includes(op)) {
@@ -1069,6 +1092,10 @@ async function dispatchInner(op, payload, sessionId) {
 
   if (name === "capability_grant") {
     if (!session.grants) session.grants = [];
+    if (grantPayloadHasSecret(payload)) {
+      const rec = await appendReceipt(session, "capability_grant", { ok: false, reason: "keys_must_stay_on_node", keys_leave_node: false, node_signature: null });
+      return { ok: false, code: "FG-GATE-REFUSE", reason: "keys_must_stay_on_node", receipt: rec, keys_leave_node: false, session_id: session.id, limitation: LIMITATION, display: displayOf("Blocked", "FG-GATE-REFUSE — keys_must_stay_on_node", [["reason", "keys_must_stay_on_node"]]) };
+    }
     const origin = originOf((payload && payload.origin) || "");
     const capability = String((payload && (payload.capability || payload.kind)) || "").toLowerCase();
     const resource = String((payload && (payload.resource || payload.target)) || "").trim();
@@ -1077,21 +1104,82 @@ async function dispatchInner(op, payload, sessionId) {
       const rec = await appendReceipt(session, "capability_grant", { ok: false, reason: "bad_grant" });
       return { ok: false, code: "FG-GATE-REFUSE", reason: "bad_grant", receipt: rec, session_id: session.id, limitation: LIMITATION, display: displayOf("Blocked", "FG-GATE-REFUSE — bad_grant", [["reason", "bad_grant"]]) };
     }
-    const rec = await appendReceipt(session, "capability_grant", { origin, capability: kind, resource, keys_leave_node: false, node_signature: null });
-    session.grants.push({ origin, capability: kind, resource, receipt: rec });
-    return { ok: true, grant: { origin, capability: kind, resource }, receipt: rec, keys_leave_node: false, session_id: session.id, limitation: LIMITATION, display: displayOf("Capability grant", "Grant recorded as a hash-chained receipt. The handle key stays on the local node.", [["capability", kind], ["receipt", rec.hash.slice(0, 16)]]) };
+    if (!authorizer) {
+      const rec = await appendReceipt(session, "capability_grant", { ok: false, reason: "authorizer_unconfigured", origin, capability: kind, resource, keys_leave_node: false, node_signature: null });
+      return { ok: false, code: "FG-GATE-REFUSE", reason: "authorizer_unconfigured", receipt: rec, keys_leave_node: false, session_id: session.id, limitation: LIMITATION, display: displayOf("Blocked", "FG-GATE-REFUSE — authorizer_unconfigured", [["reason", "authorizer_unconfigured"]]) };
+    }
+    const supplied = String((payload && payload.authorizer) || "").trim();
+    const claimed = supplied ? parseAuthorizerId(supplied) : authorizer.id;
+    const presented = String((payload && payload.authorizer_mac) || "").trim().toLowerCase();
+    const expiresRaw = payload ? payload.expires : undefined;
+    let expires = null;
+    if (!(expiresRaw == null || expiresRaw === "")) {
+      if (typeof expiresRaw === "string") {
+        const parsed = parseExpiresToken(expiresRaw);
+        expires = parsed == null ? "bad" : parsed;
+      } else if (typeof expiresRaw === "number" && Number.isInteger(expiresRaw) && expiresRaw >= 0 && expiresRaw <= 4000000000) {
+        expires = expiresRaw;
+      } else {
+        expires = "bad";
+      }
+    }
+    if (expires === "bad") {
+      const rec = await appendReceipt(session, "capability_grant", { ok: false, reason: "bad_grant", origin, capability: kind, resource });
+      return { ok: false, code: "FG-GATE-REFUSE", reason: "bad_grant", receipt: rec, session_id: session.id, limitation: LIMITATION, display: displayOf("Blocked", "FG-GATE-REFUSE — bad_grant", [["reason", "bad_grant"]]) };
+    }
+    const allowAll = payload && payload.allow_all === true;
+    const extra = {};
+    if (allowAll) extra.allow_all = true;
+    if (expires != null) extra.expires = expires;
+    const macOk = claimed === authorizer.id && await authorizerMacMatches(authorizer.key, authorizer.id, origin, kind, resource, presented, extra);
+    if (!macOk) {
+      const rec = await appendReceipt(session, "capability_grant", { ok: false, reason: "unverified_authorizer", origin, capability: kind, resource, authorizer: claimed, keys_leave_node: false, node_signature: null });
+      return { ok: false, code: "FG-GATE-REFUSE", reason: "unverified_authorizer", receipt: rec, keys_leave_node: false, session_id: session.id, limitation: LIMITATION, display: displayOf("Blocked", "FG-GATE-REFUSE — unverified_authorizer", [["reason", "unverified_authorizer"]]) };
+    }
+    if (expires != null && expires <= Math.floor(Date.now() / 1000)) {
+      const rec = await appendReceipt(session, "capability_grant", { ok: false, reason: "grant_expired", origin, capability: kind, resource, authorizer: claimed, expires, keys_leave_node: false, node_signature: null });
+      return { ok: false, code: "FG-GATE-REFUSE", reason: "grant_expired", receipt: rec, keys_leave_node: false, session_id: session.id, limitation: LIMITATION, display: displayOf("Blocked", "FG-GATE-REFUSE — grant_expired", [["reason", "grant_expired"]]) };
+    }
+    const recorded = {
+      origin,
+      capability: kind,
+      resource,
+      authorizer: authorizer.id,
+      authorizer_verified: true,
+      authorizer_mac: presented,
+      keys_leave_node: false,
+      node_signature: null,
+      note: "AZ Browser verified the authorizer for this grant. The hash chain records it. The handle key stays on the local node.",
+    };
+    if (allowAll) recorded.allow_all = true;
+    if (expires != null) recorded.expires = expires;
+    const rec = await appendReceipt(session, "capability_grant", recorded);
+    session.grants.push({ origin, capability: kind, resource, authorizer: authorizer.id, authorizer_mac: presented, allow_all: allowAll, expires, receipt: rec });
+    return {
+      ok: true,
+      grant: { origin, capability: kind, resource, authorizer: authorizer.id },
+      authorizer_verified: true,
+      receipt: rec,
+      keys_leave_node: false,
+      revocation: "none",
+      expires: expires == null ? null : expires,
+      limit: REPLAY_LIMIT,
+      session_id: session.id,
+      limitation: LIMITATION,
+      display: displayOf("Capability grant", "AZ Browser verified the authorizer and recorded the grant. The handle key stays on the local node.", [["capability", kind], ["authorizer", authorizer.id], ["receipt", rec.hash.slice(0, 16)]]),
+    };
   }
 
   if (name === "capability_check") {
     if (!session.grants) session.grants = [];
-    const decision = capabilityDecision(session.grants, (payload && payload.origin) || "", (payload && (payload.kind || payload.capability)) || "", (payload && (payload.target || payload.resource)) || "");
+    const decision = await capabilityDecision(session.grants, (payload && payload.origin) || "", (payload && (payload.kind || payload.capability)) || "", (payload && (payload.target || payload.resource)) || "", authorizer);
     if (!decision.ok) {
       const rec = await appendReceipt(session, "capability_check", { ok: false, code: "FG-GATE-REFUSE", reason: decision.reason, origin: decision.origin || "", kind: decision.kind || "", target: decision.target || "" });
       return { ...decision, allowed: false, receipt: rec, keys_leave_node: false, session_id: session.id, limitation: LIMITATION, display: displayOf("Blocked", "FG-GATE-REFUSE — " + decision.reason, [["code", "FG-GATE-REFUSE"], ["reason", decision.reason]]) };
     }
     if (decision.grant) {
       const rec = await appendReceipt(session, "capability_check", { ok: true, origin: decision.origin, kind: decision.kind, target: decision.target, grant: decision.grant.receipt.hash });
-      return { ok: true, allowed: true, origin: decision.origin, kind: decision.kind, target: decision.target, receipt: decision.grant.receipt, check_receipt: rec, keys_leave_node: false, session_id: session.id, limitation: LIMITATION, display: displayOf("Capability allowed", "Request allowed under a receipted grant.", [["kind", decision.kind], ["receipt", decision.grant.receipt.hash.slice(0, 16)]]) };
+      return { ok: true, allowed: true, origin: decision.origin, kind: decision.kind, target: decision.target, path_check: decision.path_check, path_check_note: decision.path_check_note, receipt: decision.grant.receipt, check_receipt: rec, keys_leave_node: false, session_id: session.id, limitation: LIMITATION, display: displayOf("Capability allowed", "Request allowed under a receipted grant.", [["kind", decision.kind], ["receipt", decision.grant.receipt.hash.slice(0, 16)]]) };
     }
     const rec = await appendReceipt(session, "capability_check", { ok: true, origin: decision.origin, kind: decision.kind, default: "own-origin" });
     return { ...decision, receipt: rec, keys_leave_node: false, session_id: session.id, limitation: LIMITATION, display: displayOf("Capability allowed", "Own-origin request allowed.", [["kind", decision.kind], ["receipt", rec.hash.slice(0, 16)]]) };

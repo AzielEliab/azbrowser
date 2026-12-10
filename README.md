@@ -57,7 +57,9 @@ the three fails review.
   blocked capability) says what happened and what to do next. Settings
   are on the page. There is no hidden switch.
 - **Peace.** No ads, no tracking, no telemetry, and no notification
-  spam. Capability grants are rare, receipted, and specific.
+  spam. Capability grants are rare, receipted, and specific. AZ Browser
+  accepts a grant only when its authorizer HMAC verifies against the
+  configured key.
 
 The live MirageGrid global Cap-7 decoys (`azbooth.az`, `azflag.az`,
 `azstandby.az`) stay a separate layer from the per-node slots: four
@@ -165,7 +167,7 @@ Every control calls a real `/v1` handler (same op agents call). No dead buttons.
 | FragGate call | `POST /v1/fraggate/call` | PROXY to aziel-runtime |
 | Live Nodes strip | `GET /v1/mesh` · `GET /v1/mesh/nodes` | PROXY to aziel-runtime (default OFF; QNS-CD-1.0 cross-map in payload) |
 | Resolve | `POST /v1/resolve` | `resolve` |
-| Capability grant / check | `POST /v1/capability_grant` · `/v1/capability_check` | receipted sandbox |
+| Capability grant / check | `POST /v1/capability_grant` · `/v1/capability_check` | verified authorizer HMAC, then a receipt |
 | Local app | `POST /v1/local_app` | `local_app` |
 | Promote quarantined mesh bytes | `POST /v1/navigate` with `operator_override: true` | explicit operator override; scanner stays absent |
 | Island / block peer / trust | `POST /v1/island_mode` · `/v1/peer_block` · `/v1/trust` | this node only; no network-wide cutoff |

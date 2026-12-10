@@ -1,8 +1,10 @@
 """Ed25519 (RFC 8032) for mesh handle-key checks.
 
-AZBrowser navigation calls ``verify`` only. ``node_sign`` exists so a test
+AZ Browser navigation calls ``verify`` only. ``node_sign`` exists so a test
 or the local node stand-in can produce a signature. Navigate, resolve, and
-the capability sandbox never call it and never accept a secret key.
+the capability sandbox never call it and never accept a handle secret.
+Capability grants check a separate configured authorizer HMAC. That key is
+not a handle key, and the grant request cannot supply it.
 
 Author: Aziel Eliab only.
 """

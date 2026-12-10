@@ -1,0 +1,51 @@
+{
+  "key_utf8": "test-authorizer-key!",
+  "authorizer": "operator",
+  "origin": "aziel://library",
+  "hmac": {
+    "capability": "network",
+    "resource": "https://files.example/v1",
+    "expires": 2000000000,
+    "binding": "{\"authorizer\":\"operator\",\"capability\":\"network\",\"expires\":2000000000,\"origin\":\"aziel://library\",\"product\":\"AZ Browser\",\"resource\":\"https://files.example/v1\",\"v\":1}",
+    "mac": "72d4fea56909e28638fc83eab5d695c75d359b58fb4e366bb9b0174bdf7b6bf8"
+  },
+  "expires_tokens": [
+    {"id": "expires-int", "token": "2000000000", "expect": "accept"},
+    {"id": "expires-float", "token": "2000000000.0", "expect": "refuse"}
+  ],
+  "unguarded": [
+    {"id": "backslash-host-fetch", "kind": "fetch", "origin": "https://files.example", "target": "https://evil.example\\@files.example/v1/x", "expect": "deny"},
+    {"id": "backslash-host-network", "kind": "network", "origin": "https://files.example", "target": "https://evil.example\\@files.example/v1/x", "expect": "deny"}
+  ],
+  "urls": [
+    {"id": "backslash-host", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://evil.example\\@files.example/v1/x", "expect": "deny"},
+    {"id": "backslash-host-network", "kind": "network", "resource": "https://files.example/v1", "target": "https://evil.example\\@files.example/v1/x", "expect": "deny"},
+    {"id": "backslash-dotdot", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example/v1/..\\admin", "expect": "deny"},
+    {"id": "backslash-dotdot-network", "kind": "network", "resource": "https://files.example/v1", "target": "https://files.example/v1/..\\admin", "expect": "deny"},
+    {"id": "dotdot-above-root", "kind": "fetch", "resource": "https://files.example/admin", "target": "https://files.example/../admin", "expect": "deny"},
+    {"id": "plus-path", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example/v1/a+b", "expect": "deny"},
+    {"id": "percent-zz", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example/%zz", "expect": "deny"},
+    {"id": "percent-c0ae", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example/%c0%ae", "expect": "deny"},
+    {"id": "leading-space", "kind": "fetch", "resource": "https://files.example/v1", "target": " https://files.example/v1/x", "expect": "deny"},
+    {"id": "nul", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example/v1\u0000x", "expect": "deny"},
+    {"id": "ideo-dot-host", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files\u3002example/v1/x", "expect": "deny"},
+    {"id": "userinfo", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://user:pass@files.example/v1/x", "expect": "deny"},
+    {"id": "cross-origin", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://evil.example/v1/x", "expect": "deny"},
+    {"id": "within", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example/v1/ok", "expect": "allow"},
+    {"id": "tab-dot", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example/v1/.\t./admin", "expect": "deny"},
+    {"id": "tab-dot-network", "kind": "network", "resource": "https://files.example/v1", "target": "https://files.example/v1/.\t./admin", "expect": "deny"},
+    {"id": "lf-dot", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example/v1/.\n./admin", "expect": "deny"},
+    {"id": "cr-dotdot", "kind": "network", "resource": "https://files.example/v1", "target": "https://files.example/v1/..\r/admin", "expect": "deny"},
+    {"id": "percent-tab-dot", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example/v1/%2e\t%2e/admin", "expect": "deny"},
+    {"id": "query-path", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example?/v1/x", "expect": "deny"},
+    {"id": "fragment-path", "kind": "network", "resource": "https://files.example/v1", "target": "https://files.example#/v1/x", "expect": "deny"},
+    {"id": "empty-port", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example:/v1", "expect": "deny"},
+    {"id": "leading-zero-port", "kind": "fetch", "resource": "https://files.example:443/v1", "target": "https://files.example:0443/v1", "expect": "deny"},
+    {"id": "bad-port-range", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example:99999/v1", "expect": "deny"},
+    {"id": "bad-port-text", "kind": "network", "resource": "https://files.example/v1", "target": "https://files.example:abc/v1", "expect": "deny"},
+    {"id": "fullwidth-slash-host", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example\uff0fv1", "expect": "deny"},
+    {"id": "tab-in-host", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://fi\tles.example/v1/x", "expect": "deny"},
+    {"id": "percent-zz-under-grant", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example/v1/%zz", "expect": "deny"},
+    {"id": "percent-c0ae-under-grant", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example/v1/%c0%ae", "expect": "deny"}
+  ]
+}

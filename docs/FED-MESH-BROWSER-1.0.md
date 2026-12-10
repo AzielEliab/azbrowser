@@ -248,13 +248,47 @@ Mesh origins (`aziel://<handle>`) and local apps
 - local files
 
 Own-origin storage and same-origin fetch are allowed and receipted.
-Anything else needs `capability_grant`. The grant is an append-only
-`azbrowser.receipt` (`capability_grant`). A later `capability_check`
-that matches returns that grant receipt. The handle key is not used
-to sign the grant in this process: `node_signature` is null and
-`keys_leave_node` is false. When qnm-node grows a sign-on-node op,
-the adapter can attach the returned signature without ever receiving
-the key.
+Anything else needs `capability_grant`. AZ Browser accepts that grant
+only when an HMAC binds the authorizer id, origin, capability, and
+resource, and that HMAC verifies against the configured authorizer key
+(`AZBROWSER_GRANT_AUTHORIZER_KEY`, at least 16 bytes, or even-length
+hex of at least 32 digits). The authorizer id defaults to `operator`
+(`AZBROWSER_GRANT_AUTHORIZER_ID`). A missing key is
+`authorizer_unconfigured`. A bad or missing HMAC is
+`unverified_authorizer`. `capability_check` verifies the same HMAC
+again before it allows the request, so a hash chain alone does not
+prove who authorized the grant.
+
+The local shell resolves every file path one segment at a time with
+`realpath` against a fixed base. It does not collapse `..` before that
+walk, so a symlink followed by `..` cannot hide a path outside the
+scope. That resolution happens only when the decision is made: the
+path can change before a later use. A hardlink to a file outside the
+scope is not detected. The Worker has no filesystem access, so its
+file check is lexical only. The decision says so, and the host must
+enforce the real path. Both compare on a segment boundary. The target
+must equal the scope or begin with the scope plus `/`.
+
+The authority of a URL ends at `/`, `?`, `#`, or `\`, and an empty path
+is `/`. Tab, CR, LF, a backslash, userinfo, leading or trailing space,
+NUL, `+` in the path, a broken percent-escape such as `%zz` or
+`%c0%ae`, an ideographic dot in the host, an empty port, and a
+leading-zero port are refused. AZ Browser does not guess a second
+reading of those strings. `..` that would climb above the URL root is
+refused rather than clamped. A resource of `*` does not match every target.
+`allow_all: true` is an explicit opt-in, and it has to be inside the
+HMAC. Optional `expires` is a unix second inside the same HMAC; a past
+value is `grant_expired`. A decimal such as `2000000000.0` is refused.
+
+A grant HMAC can be presented again. AZ Browser has no revocation list.
+A grant with no `expires` does not expire.
+
+The grant is still an append-only
+`azbrowser.receipt` (`capability_grant`). The handle key is not the
+authorizer key and is not used here: `node_signature` is null and
+`keys_leave_node` is false. The grant request cannot supply the
+authorizer key. When qnm-node grows a sign-on-node op, the adapter can
+attach the returned handle signature without ever receiving the key.
 
 This sandbox is what stops mesh apps from calling trackers or loading
 injected third-party ads. It is not a detector and it does not claim

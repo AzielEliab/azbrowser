@@ -1392,27 +1392,354 @@ export function originOf(target) {
   }
 }
 
-export function capabilityDecision(grants, origin, kind, target) {
-  const map = { network: "network", net: "network", fetch: "fetch", cross_origin: "fetch", storage: "storage", file: "file" };
-  const norm = map[String(kind || "").toLowerCase()] || "";
+const GRANT_KINDS = { network: "network", net: "network", fetch: "fetch", cross_origin: "fetch", storage: "storage", file: "file" };
+const GRANT_SECRET = new Set([
+  "private_key", "privatekey", "secret_key", "secretkey", "signing_key", "signingkey",
+  "seed", "priv", "privkey", "ed25519_secret", "sk", "secret",
+  "authorizer_key", "authorizer_secret", "authorizerkey",
+  "hmac_key", "hmackey", "api_key", "apikey", "key",
+]);
+const AUTHORIZER_ID = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,78}[A-Za-z0-9])?$/;
+
+function fieldNames(key) {
+  const text = String(key).trim();
+  const folded = text.toLowerCase().replace(/-/g, "_");
+  const snake = text.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().replace(/-/g, "_");
+  const compact = folded.replace(/_/g, "");
+  return [folded, snake, compact];
+}
+
+export function grantPayloadHasSecret(payload) {
+  if (!payload || typeof payload !== "object") return false;
+  return Object.keys(payload).some((key) => fieldNames(key).some((name) => GRANT_SECRET.has(name)));
+}
+
+export function parseAuthorizerKey(raw) {
+  if (raw instanceof Uint8Array) return raw.byteLength >= 16 ? raw : null;
+  const text = String(raw || "").trim();
+  if (!text) return null;
+  if (/^[0-9a-fA-F]{32,}$/.test(text) && text.length % 2 === 0) {
+    const out = new Uint8Array(text.length / 2);
+    for (let i = 0; i < out.length; i += 1) out[i] = Number.parseInt(text.slice(i * 2, i * 2 + 2), 16);
+    return out.byteLength >= 16 ? out : null;
+  }
+  const bytes = new TextEncoder().encode(text);
+  return bytes.byteLength >= 16 ? bytes : null;
+}
+
+export function parseAuthorizerId(raw) {
+  const text = String(raw || "").trim();
+  return AUTHORIZER_ID.test(text) ? text : "";
+}
+
+export function grantBinding(authorizer, origin, capability, resource, extra = {}) {
+  const body = {
+    authorizer,
+    capability,
+    origin,
+    product: "AZ Browser",
+    resource,
+    v: 1,
+  };
+  if (extra && extra.allow_all === true) body.allow_all = true;
+  if (extra && Number.isInteger(extra.expires)) body.expires = extra.expires;
+  return canonical(body);
+}
+
+const HOST_DOTS = ["\u3002", "\uff0e", "\uff61"];
+const HEX = /^[0-9a-fA-F]{2}$/;
+export const REPLAY_LIMIT = "A grant HMAC can be presented again. AZ Browser has no revocation list. A grant with no expires does not expire.";
+export const WORKER_FILE_CHECK = "lexical";
+export const WORKER_FILE_NOTE = "The Worker file check is lexical only. The host must enforce the real path.";
+
+function utf8Bytes(value) {
+  const text = String(value);
+  const bytes = [];
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === "%") {
+      const pair = text.slice(i + 1, i + 3);
+      if (!HEX.test(pair)) return null;
+      bytes.push(Number.parseInt(pair, 16));
+      i += 2;
+      continue;
+    }
+    for (const b of new TextEncoder().encode(text[i])) bytes.push(b);
+  }
+  return bytes;
+}
+
+function badPercent(value) {
+  const bytes = utf8Bytes(value);
+  if (!bytes) return true;
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+function hasControls(value) {
+  return /[\t\r\n]/.test(String(value));
+}
+
+function splitRest(rest) {
+  let cut = rest.length;
+  for (const sep of ["/", "?", "#", "\\"]) {
+    const idx = rest.indexOf(sep);
+    if (idx !== -1 && idx < cut) cut = idx;
+  }
+  const authority = rest.slice(0, cut);
+  const tail = rest.slice(cut);
+  if (tail.startsWith("/")) return { authority, path: tail.split("?")[0].split("#")[0] || "/" };
+  return { authority, path: "/" };
+}
+
+function urlPathOf(value) {
+  const text = String(value);
+  if (!text.includes("://")) return text.split("?")[0].split("#")[0];
+  const rest = text.split("://")[1] || "";
+  return splitRest(rest).path;
+}
+
+function authorityRejected(authority) {
+  if (!authority || authority.includes("@") || hasControls(authority)) return true;
+  if (HOST_DOTS.some((dot) => authority.includes(dot)) || authority.includes("\uff0f")) return true;
+  if (!/^[A-Za-z0-9._-]+(?::[0-9]+)?$/.test(authority)) return true;
+  if (!authority.includes(":")) return false;
+  const port = authority.slice(authority.lastIndexOf(":") + 1);
+  const host = authority.slice(0, authority.lastIndexOf(":"));
+  if (!host || port === "" || !/^[0-9]+$/.test(port)) return true;
+  if (port.length > 1 && port.startsWith("0")) return true;
+  if (Number(port) > 65535) return true;
+  return false;
+}
+
+export function urlRejected(value) {
+  if (typeof value !== "string" || !value || value !== value.trim()) return true;
+  if (hasControls(value) || value.includes("\0") || value.includes("\\") || badPercent(value)) return true;
+  if (urlPathOf(value).includes("+")) return true;
+  if (!value.includes("://")) return false;
+  const rest = value.split("://")[1] || "";
+  if (!rest.split("://")[0] && value.startsWith("://")) return true;
+  return authorityRejected(splitRest(rest).authority);
+}
+
+export function parseExpiresToken(token) {
+  if (typeof token !== "string" || !/^(?:0|[1-9][0-9]{0,9})$/.test(token)) return null;
+  const value = Number(token);
+  if (!Number.isInteger(value) || value < 0 || value > 4000000000) return null;
+  return value;
+}
+
+function decodePercent(value) {
+  const text = String(value);
+  if (
+    text.includes("\0")
+    || text.includes("\\")
+    || text.includes("+")
+    || hasControls(text)
+    || badPercent(text)
+  ) return null;
+  const bytes = utf8Bytes(text);
+  if (!bytes) return null;
+  try {
+    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
+    if (decoded.includes("\0")) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function dotdotLeft(path) {
+  return String(path).split("/").some((part) => part === "..");
+}
+
+export function normalizeFilePath(value) {
+  if (typeof value !== "string" || !value || value !== value.trim()) return null;
+  const text = decodePercent(value);
+  if (text == null) return null;
+  const absolute = text.startsWith("/");
+  const parts = [];
+  let climbed = false;
+  for (const seg of text.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (!parts.length) {
+        if (absolute) continue;
+        climbed = true;
+        break;
+      }
+      parts.pop();
+      continue;
+    }
+    parts.push(seg);
+  }
+  if (climbed) return null;
+  const resolved = (absolute ? "/" : "") + parts.join("/");
+  if (!resolved || resolved === "." || dotdotLeft(resolved)) return null;
+  return resolved;
+}
+
+export function fileWithin(scope, target) {
+  const left = normalizeFilePath(scope);
+  const right = normalizeFilePath(target);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const prefix = left.replace(/\/$/, "");
+  if (!prefix) return false;
+  return right.startsWith(prefix + "/");
+}
+
+export function collapseUrlPath(path) {
+  if (typeof path !== "string") return null;
+  const decoded = decodePercent(path);
+  if (decoded == null) return null;
+  const parts = [];
+  for (const seg of decoded.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (!parts.length) return null;
+      parts.pop();
+      continue;
+    }
+    parts.push(seg);
+  }
+  const collapsed = "/" + parts.join("/");
+  if (dotdotLeft(collapsed)) return null;
+  return collapsed;
+}
+
+function rawOrigin(value) {
+  const mark = value.indexOf("://");
+  const scheme = value.slice(0, mark).toLowerCase();
+  const rest = value.slice(mark + 3);
+  const authority = splitRest(rest).authority.toLowerCase();
+  if (!scheme || !authority || authorityRejected(authority)) return "";
+  return scheme + "://" + authority;
+}
+
+export function urlScope(value) {
+  if (urlRejected(value)) return null;
+  if (!value.includes("://")) {
+    const path = collapseUrlPath(value.startsWith("/") ? value : "/" + value);
+    if (path == null) return null;
+    return ["", path];
+  }
+  const path = collapseUrlPath(urlPathOf(value) || "/");
+  if (path == null) return null;
+  const origin = rawOrigin(value);
+  if (!origin) return null;
+  return [origin, path];
+}
+
+export function urlWithin(scope, target) {
+  let left;
+  let right;
+  try {
+    left = urlScope(scope);
+    right = urlScope(target);
+  } catch {
+    return false;
+  }
+  if (!left || !right || left[0] !== right[0]) return false;
+  if (left[1] === "/") return true;
+  if (left[1] === right[1]) return true;
+  const prefix = left[1].replace(/\/$/, "");
+  return Boolean(prefix) && right[1].startsWith(prefix + "/");
+}
+
+export function scopeCovers(kind, resource, target, allowAll = false) {
+  if (allowAll === true) return true;
+  if (kind === "file") return fileWithin(resource, target);
+  return urlWithin(resource, target);
+}
+
+function macEqual(presented, expected) {
+  const got = String(presented || "").trim().toLowerCase();
+  const want = String(expected || "");
+  if (got.length !== want.length || got.length !== 64) return false;
+  let diff = 0;
+  for (let i = 0; i < got.length; i += 1) diff |= got.charCodeAt(i) ^ want.charCodeAt(i);
+  return diff === 0;
+}
+
+export async function authorizerMacMatches(key, authorizer, origin, capability, resource, presented, extra = {}) {
+  try {
+    const expected = await authorizerMac(key, authorizer, origin, capability, resource, extra);
+    return macEqual(presented, expected);
+  } catch {
+    return false;
+  }
+}
+
+export async function authorizerMac(key, authorizer, origin, capability, resource, extra = {}) {
+  const raw = parseAuthorizerKey(key);
+  const kind = GRANT_KINDS[String(capability || "").trim().toLowerCase()] || "";
   const originN = originOf(origin);
-  const targetS = String(target || "").trim();
-  if (!norm || !originN || !targetS) return { ok: false, code: REFUSE, reason: "bad_grant" };
+  const resourceN = String(resource || "").trim();
+  const ident = parseAuthorizerId(authorizer);
+  if (!raw || !kind || !originN || !resourceN || !ident) {
+    throw new Error("authorizer mac needs a key, authorizer, origin, capability, and resource");
+  }
+  const cryptoKey = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(grantBinding(ident, originN, kind, resourceN, extra)));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function grantExtra(row) {
+  const extra = {};
+  if (row && row.allow_all === true) extra.allow_all = true;
+  if (row && Number.isInteger(row.expires)) extra.expires = row.expires;
+  return extra;
+}
+
+async function grantRowVerified(authorizer, row) {
+  if (!authorizer || !authorizer.key || !authorizer.id) return false;
+  if (row.authorizer !== authorizer.id) return false;
+  if (Number.isInteger(row.expires) && row.expires <= Math.floor(Date.now() / 1000)) return false;
+  let expected = "";
+  try {
+    expected = await authorizerMac(authorizer.key, authorizer.id, row.origin, row.capability, row.resource, grantExtra(row));
+  } catch {
+    return false;
+  }
+  return macEqual(row.authorizer_mac, expected);
+}
+
+function annotate(decision, norm) {
+  if (norm === "file") {
+    decision.path_check = WORKER_FILE_CHECK;
+    decision.path_check_note = WORKER_FILE_NOTE;
+  }
+  return decision;
+}
+
+export async function capabilityDecision(grants, origin, kind, target, authorizer) {
+  const norm = GRANT_KINDS[String(kind || "").toLowerCase()] || "";
+  const originN = originOf(origin);
+  const targetS = String(target || "");
+  if (!norm || !originN || !targetS.trim()) return annotate({ ok: false, code: REFUSE, reason: "bad_grant" }, norm);
   const targetOrigin = originOf(targetS);
-  if (norm === "storage" && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "storage" };
+  const rejectedUrl = targetS.includes("://") && urlRejected(targetS);
+  if (norm === "storage" && !rejectedUrl && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "storage" };
   if (norm === "storage") return { ok: false, code: REFUSE, reason: "storage_outside_origin", origin: originN, kind: norm, target: targetS };
-  if (norm === "fetch" && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "fetch" };
-  const grant = (grants || []).find((row) => {
-    if (row.origin !== originN || row.capability !== norm) return false;
-    const resource = row.resource;
-    return resource === targetS || resource === targetOrigin || resource === "*" || targetS.startsWith(String(resource).replace(/\/$/, "") + "/") || targetS === String(resource).replace(/\/$/, "");
-  });
+  if (norm === "fetch" && !rejectedUrl && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "fetch" };
+  let grant = null;
+  for (const row of grants || []) {
+    if (row.origin !== originN || row.capability !== norm) continue;
+    if (!scopeCovers(norm, row.resource, targetS, row.allow_all === true)) continue;
+    if (!(await grantRowVerified(authorizer, row))) continue;
+    grant = row;
+    break;
+  }
   if (norm === "fetch" && !grant) return { ok: false, code: REFUSE, reason: "cross_origin_not_granted", origin: originN, kind: norm, target: targetS };
-  if (norm === "file" && !grant) return { ok: false, code: REFUSE, reason: "file_not_granted", origin: originN, kind: norm, target: targetS };
+  if (norm === "file" && !grant) return annotate({ ok: false, code: REFUSE, reason: "file_not_granted", origin: originN, kind: norm, target: targetS }, norm);
   if (norm === "network" && originN !== targetOrigin && !grant) {
     return { ok: false, code: REFUSE, reason: "network_not_granted", origin: originN, kind: norm, target: targetS };
   }
-  if (norm === "network" && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "network" };
+  if (norm === "network" && !rejectedUrl && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "network" };
   if (!grant) return { ok: false, code: REFUSE, reason: "network_not_granted", origin: originN, kind: norm, target: targetS };
-  return { ok: true, allowed: true, origin: originN, kind: norm, target: targetS, grant };
+  return annotate({ ok: true, allowed: true, origin: originN, kind: norm, target: targetS, grant }, norm);
 }
