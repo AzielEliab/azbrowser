@@ -259,18 +259,26 @@ hex of at least 32 digits). The authorizer id defaults to `operator`
 again before it allows the request, so a hash chain alone does not
 prove who authorized the grant.
 
-The local shell resolves file paths with `normpath` and, when absolute,
-`realpath`. The Worker resolves those paths lexically, because it has
-no filesystem `realpath`. Both then compare on a segment boundary: the
-target must equal the scope or begin with the scope plus `/`. A `..`
-segment that remains after that resolution is refused. URL paths,
-including fetch and network grants, drop dot segments the same way
-before that boundary check. A resource of `*` does not match
-every target. `allow_all: true` is an explicit opt-in, and it has to
-be inside the HMAC. Optional `expires` is a unix second inside the
-same HMAC; a past value is `grant_expired`. AZ Browser does not keep a
-nonce list, so the same unexpired HMAC can be presented again for that
-same scope until it expires. A grant with no `expires` does not expire.
+The local shell resolves every file path with `normpath` and `realpath`
+against a fixed base, including relative paths. A symlink that leaves
+the scope is refused. The Worker has no filesystem access, so its file
+check is lexical only: the decision says so, and the host must enforce
+the real path. Both compare on a segment boundary. The target must
+equal the scope or begin with the scope plus `/`. A `..` segment that
+remains after resolution is refused.
+
+URL paths drop dot segments before that boundary check. A backslash,
+userinfo, leading or trailing space, NUL, `+` in the path, a broken
+percent-escape such as `%zz` or `%c0%ae`, or an ideographic dot in the
+host is refused. AZ Browser does not guess a second reading of those
+strings. `..` that would climb above the URL root is refused rather
+than clamped. A resource of `*` does not match every target.
+`allow_all: true` is an explicit opt-in, and it has to be inside the
+HMAC. Optional `expires` is a unix second inside the same HMAC; a past
+value is `grant_expired`. A decimal such as `2000000000.0` is refused.
+
+A grant HMAC can be presented again. AZ Browser has no revocation list.
+A grant with no `expires` does not expire.
 
 The grant is still an append-only
 `azbrowser.receipt` (`capability_grant`). The handle key is not the

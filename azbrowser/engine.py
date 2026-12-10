@@ -112,6 +112,7 @@ class Engine:
         *,
         authorizer_key: bytes | str | None = None,
         authorizer_id: str | None = None,
+        file_base: str | None = None,
     ) -> None:
         self.tabs = TabSession()
         self.ledger = ledger or Ledger()
@@ -121,6 +122,7 @@ class Engine:
             authorizer_key=authorizer_key,
             authorizer_id=authorizer_id,
             configure_from_env=authorizer_key is None and authorizer_id is None,
+            file_base=file_base,
         )
         self.island = False
         self.blocked: set[str] = set()

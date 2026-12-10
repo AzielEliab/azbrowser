@@ -1446,9 +1446,72 @@ export function grantBinding(authorizer, origin, capability, resource, extra = {
   return canonical(body);
 }
 
-function unquotePath(value) {
+const HOST_DOTS = ["\u3002", "\uff0e", "\uff61"];
+const HEX = /^[0-9a-fA-F]{2}$/;
+export const REPLAY_LIMIT = "A grant HMAC can be presented again. AZ Browser has no revocation list. A grant with no expires does not expire.";
+export const WORKER_FILE_CHECK = "lexical";
+export const WORKER_FILE_NOTE = "The Worker file check is lexical only. The host must enforce the real path.";
+
+function utf8Bytes(value) {
+  const text = String(value);
+  const bytes = [];
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === "%") {
+      const pair = text.slice(i + 1, i + 3);
+      if (!HEX.test(pair)) return null;
+      bytes.push(Number.parseInt(pair, 16));
+      i += 2;
+      continue;
+    }
+    for (const b of new TextEncoder().encode(text[i])) bytes.push(b);
+  }
+  return bytes;
+}
+
+function badPercent(value) {
+  const bytes = utf8Bytes(value);
+  if (!bytes) return true;
   try {
-    return decodeURIComponent(String(value ?? "").replace(/\+/g, "%20"));
+    new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+function urlPathOf(value) {
+  const text = String(value);
+  if (!text.includes("://")) return text.split("?")[0].split("#")[0];
+  const rest = text.split("://")[1] || "";
+  if (!rest.includes("/")) return "";
+  return "/" + rest.split("/").slice(1).join("/").split("?")[0].split("#")[0];
+}
+
+export function urlRejected(value) {
+  if (typeof value !== "string" || !value || value !== value.trim()) return true;
+  if (value.includes("\0") || value.includes("\\") || badPercent(value)) return true;
+  if (urlPathOf(value).includes("+")) return true;
+  if (!value.includes("://")) return false;
+  const rest = value.split("://")[1] || "";
+  const authority = rest.split("/")[0].split("?")[0].split("#")[0];
+  if (authority.includes("@") || HOST_DOTS.some((dot) => authority.includes(dot))) return true;
+  return false;
+}
+
+export function parseExpiresToken(token) {
+  if (typeof token !== "string" || !/^(?:0|[1-9][0-9]{0,9})$/.test(token)) return null;
+  const value = Number(token);
+  if (!Number.isInteger(value) || value < 0 || value > 4000000000) return null;
+  return value;
+}
+
+function decodePercent(value) {
+  const text = String(value);
+  if (text.includes("\0") || text.includes("\\") || text.includes("+") || badPercent(text)) return null;
+  const bytes = utf8Bytes(text);
+  if (!bytes) return null;
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
   } catch {
     return null;
   }
@@ -1459,22 +1522,26 @@ function dotdotLeft(path) {
 }
 
 export function normalizeFilePath(value) {
-  const text = unquotePath(value);
-  if (text == null || !text.trim() || text.includes("\0")) return null;
+  if (typeof value !== "string" || !value || value !== value.trim()) return null;
+  const text = decodePercent(value);
+  if (text == null) return null;
   const absolute = text.startsWith("/");
   const parts = [];
+  let climbed = false;
   for (const seg of text.split("/")) {
     if (seg === "" || seg === ".") continue;
     if (seg === "..") {
       if (!parts.length) {
         if (absolute) continue;
-        return null;
+        climbed = true;
+        break;
       }
       parts.pop();
       continue;
     }
     parts.push(seg);
   }
+  if (climbed) return null;
   const resolved = (absolute ? "/" : "") + parts.join("/");
   if (!resolved || resolved === "." || dotdotLeft(resolved)) return null;
   return resolved;
@@ -1491,10 +1558,11 @@ export function fileWithin(scope, target) {
 }
 
 export function collapseUrlPath(path) {
-  const raw = unquotePath(path || "/");
-  if (raw == null || raw.includes("\0")) return null;
+  if (typeof path !== "string") return null;
+  const decoded = decodePercent(path);
+  if (decoded == null) return null;
   const parts = [];
-  for (const seg of raw.split("/")) {
+  for (const seg of decoded.split("/")) {
     if (seg === "" || seg === ".") continue;
     if (seg === "..") {
       if (!parts.length) return null;
@@ -1508,17 +1576,27 @@ export function collapseUrlPath(path) {
   return collapsed;
 }
 
+function rawOrigin(value) {
+  const mark = value.indexOf("://");
+  const scheme = value.slice(0, mark).toLowerCase();
+  const rest = value.slice(mark + 3);
+  const authority = rest.split("/")[0].split("?")[0].split("#")[0].toLowerCase();
+  if (!scheme || !authority) return "";
+  return scheme + "://" + authority;
+}
+
 export function urlScope(value) {
-  const text = String(value || "").trim();
-  if (!text) return null;
-  if (!text.includes("://")) {
-    const path = collapseUrlPath(text.startsWith("/") ? text : "/" + text);
+  if (urlRejected(value)) return null;
+  if (!value.includes("://")) {
+    const path = collapseUrlPath(value.startsWith("/") ? value : "/" + value);
     if (path == null) return null;
     return ["", path];
   }
-  const path = collapseUrlPath(new URL(text).pathname || "/");
+  const path = collapseUrlPath(urlPathOf(value) || "/");
   if (path == null) return null;
-  return [originOf(text), path];
+  const origin = rawOrigin(value);
+  if (!origin) return null;
+  return [origin, path];
 }
 
 export function urlWithin(scope, target) {
@@ -1595,15 +1673,23 @@ async function grantRowVerified(authorizer, row) {
   return macEqual(row.authorizer_mac, expected);
 }
 
+function annotate(decision, norm) {
+  if (norm === "file") {
+    decision.path_check = WORKER_FILE_CHECK;
+    decision.path_check_note = WORKER_FILE_NOTE;
+  }
+  return decision;
+}
+
 export async function capabilityDecision(grants, origin, kind, target, authorizer) {
   const norm = GRANT_KINDS[String(kind || "").toLowerCase()] || "";
   const originN = originOf(origin);
-  const targetS = String(target || "").trim();
-  if (!norm || !originN || !targetS) return { ok: false, code: REFUSE, reason: "bad_grant" };
+  const targetS = String(target || "");
+  if (!norm || !originN || !targetS.trim()) return annotate({ ok: false, code: REFUSE, reason: "bad_grant" }, norm);
   const targetOrigin = originOf(targetS);
   if (norm === "storage" && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "storage" };
   if (norm === "storage") return { ok: false, code: REFUSE, reason: "storage_outside_origin", origin: originN, kind: norm, target: targetS };
-  if (norm === "fetch" && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "fetch" };
+  if (norm === "fetch" && !urlRejected(targetS) && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "fetch" };
   let grant = null;
   for (const row of grants || []) {
     if (row.origin !== originN || row.capability !== norm) continue;
@@ -1613,11 +1699,11 @@ export async function capabilityDecision(grants, origin, kind, target, authorize
     break;
   }
   if (norm === "fetch" && !grant) return { ok: false, code: REFUSE, reason: "cross_origin_not_granted", origin: originN, kind: norm, target: targetS };
-  if (norm === "file" && !grant) return { ok: false, code: REFUSE, reason: "file_not_granted", origin: originN, kind: norm, target: targetS };
+  if (norm === "file" && !grant) return annotate({ ok: false, code: REFUSE, reason: "file_not_granted", origin: originN, kind: norm, target: targetS }, norm);
   if (norm === "network" && originN !== targetOrigin && !grant) {
     return { ok: false, code: REFUSE, reason: "network_not_granted", origin: originN, kind: norm, target: targetS };
   }
   if (norm === "network" && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "network" };
   if (!grant) return { ok: false, code: REFUSE, reason: "network_not_granted", origin: originN, kind: norm, target: targetS };
-  return { ok: true, allowed: true, origin: originN, kind: norm, target: targetS, grant };
+  return annotate({ ok: true, allowed: true, origin: originN, kind: norm, target: targetS, grant }, norm);
 }

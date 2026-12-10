@@ -14,6 +14,8 @@ import {
   authorizerMacMatches,
   parseAuthorizerKey,
   parseAuthorizerId,
+  parseExpiresToken,
+  REPLAY_LIMIT,
   classifyDestination,
   designRemotePage,
   localTrust,
@@ -1110,7 +1112,17 @@ async function dispatchInner(op, payload, sessionId) {
     const claimed = supplied ? parseAuthorizerId(supplied) : authorizer.id;
     const presented = String((payload && payload.authorizer_mac) || "").trim().toLowerCase();
     const expiresRaw = payload ? payload.expires : undefined;
-    const expires = expiresRaw == null || expiresRaw === "" ? null : (typeof expiresRaw === "number" && Number.isInteger(expiresRaw) && expiresRaw >= 0 && expiresRaw <= 4000000000 ? expiresRaw : "bad");
+    let expires = null;
+    if (!(expiresRaw == null || expiresRaw === "")) {
+      if (typeof expiresRaw === "string") {
+        const parsed = parseExpiresToken(expiresRaw);
+        expires = parsed == null ? "bad" : parsed;
+      } else if (typeof expiresRaw === "number" && Number.isInteger(expiresRaw) && expiresRaw >= 0 && expiresRaw <= 4000000000) {
+        expires = expiresRaw;
+      } else {
+        expires = "bad";
+      }
+    }
     if (expires === "bad") {
       const rec = await appendReceipt(session, "capability_grant", { ok: false, reason: "bad_grant", origin, capability: kind, resource });
       return { ok: false, code: "FG-GATE-REFUSE", reason: "bad_grant", receipt: rec, session_id: session.id, limitation: LIMITATION, display: displayOf("Blocked", "FG-GATE-REFUSE — bad_grant", [["reason", "bad_grant"]]) };
@@ -1149,6 +1161,9 @@ async function dispatchInner(op, payload, sessionId) {
       authorizer_verified: true,
       receipt: rec,
       keys_leave_node: false,
+      revocation: "none",
+      expires: expires == null ? null : expires,
+      limit: REPLAY_LIMIT,
       session_id: session.id,
       limitation: LIMITATION,
       display: displayOf("Capability grant", "AZ Browser verified the authorizer and recorded the grant. The handle key stays on the local node.", [["capability", kind], ["authorizer", authorizer.id], ["receipt", rec.hash.slice(0, 16)]]),
@@ -1164,7 +1179,7 @@ async function dispatchInner(op, payload, sessionId) {
     }
     if (decision.grant) {
       const rec = await appendReceipt(session, "capability_check", { ok: true, origin: decision.origin, kind: decision.kind, target: decision.target, grant: decision.grant.receipt.hash });
-      return { ok: true, allowed: true, origin: decision.origin, kind: decision.kind, target: decision.target, receipt: decision.grant.receipt, check_receipt: rec, keys_leave_node: false, session_id: session.id, limitation: LIMITATION, display: displayOf("Capability allowed", "Request allowed under a receipted grant.", [["kind", decision.kind], ["receipt", decision.grant.receipt.hash.slice(0, 16)]]) };
+      return { ok: true, allowed: true, origin: decision.origin, kind: decision.kind, target: decision.target, path_check: decision.path_check, path_check_note: decision.path_check_note, receipt: decision.grant.receipt, check_receipt: rec, keys_leave_node: false, session_id: session.id, limitation: LIMITATION, display: displayOf("Capability allowed", "Request allowed under a receipted grant.", [["kind", decision.kind], ["receipt", decision.grant.receipt.hash.slice(0, 16)]]) };
     }
     const rec = await appendReceipt(session, "capability_check", { ok: true, origin: decision.origin, kind: decision.kind, default: "own-origin" });
     return { ...decision, receipt: rec, keys_leave_node: false, session_id: session.id, limitation: LIMITATION, display: displayOf("Capability allowed", "Own-origin request allowed.", [["kind", decision.kind], ["receipt", rec.hash.slice(0, 16)]]) };

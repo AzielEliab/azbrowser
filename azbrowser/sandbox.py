@@ -21,7 +21,7 @@ import os
 import re
 import time
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 from .names import REFUSE
 from .receipts import Ledger
@@ -34,6 +34,17 @@ _GRANT_NOTE = (
     "AZ Browser verified the authorizer for this grant. The hash chain records it. "
     "The handle key stays on the local node."
 )
+REPLAY_LIMIT = (
+    "A grant HMAC can be presented again. AZ Browser has no revocation list. "
+    "A grant with no expires does not expire."
+)
+FILE_PATH_CHECK = "realpath"
+FILE_PATH_NOTE = (
+    "The local shell resolves file paths with realpath against a fixed base. "
+    "A path that leaves that scope is refused."
+)
+_HOST_DOTS = ("\u3002", "\uff0e", "\uff61")
+_HEX = set("0123456789abcdefABCDEF")
 
 _KINDS = {
     "network": "network",
@@ -80,16 +91,75 @@ def _field_names(key: str) -> set[str]:
     return {folded, snake, compact}
 
 
+def _bad_percent(value: str) -> bool:
+    """True for a broken % sequence or bytes that are not UTF-8.
+
+    Overlong forms such as %c0%ae fail the UTF-8 decode and are refused.
+    """
+    out = bytearray()
+    i = 0
+    while i < len(value):
+        ch = value[i]
+        if ch != "%":
+            out.extend(ch.encode("utf-8"))
+            i += 1
+            continue
+        if i + 2 >= len(value) or value[i + 1] not in _HEX or value[i + 2] not in _HEX:
+            return True
+        out.append(int(value[i + 1 : i + 3], 16))
+        i += 3
+    try:
+        out.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return False
+
+
+def _url_path(value: str) -> str:
+    if "://" not in value:
+        return value.split("?", 1)[0].split("#", 1)[0]
+    rest = value.split("://", 1)[1]
+    if "/" not in rest:
+        return ""
+    return "/" + rest.split("/", 1)[1].split("?", 1)[0].split("#", 1)[0]
+
+
+def url_rejected(value: str) -> bool:
+    """Refuse URL text Python and the Worker do not parse the same way.
+
+    A backslash, userinfo, leading or trailing space, NUL, '+' in the path,
+    a broken percent-escape, or an ideographic dot in the host is refused
+    outright. AZ Browser does not try to guess a browser's reading of it.
+    """
+    if not isinstance(value, str) or not value or value != value.strip():
+        return True
+    if "\x00" in value or "\\" in value or _bad_percent(value):
+        return True
+    if "+" in _url_path(value):
+        return True
+    if "://" not in value:
+        return False
+    rest = value.split("://", 1)[1]
+    authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if "@" in authority or any(dot in authority for dot in _HOST_DOTS):
+        return True
+    return False
+
+
 def _origin_of(target: str) -> str:
-    text = str(target or "").strip()
+    raw = str(target or "")
+    if url_rejected(raw):
+        return ""
+    text = raw.strip()
     if "://" not in text:
         return text.rstrip("/")
     parsed = urlparse(text)
+    if not parsed.scheme or not parsed.hostname:
+        return ""
     if parsed.scheme in {"aziel", "azbrowser"}:
         return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
-    host = parsed.hostname or ""
     port = f":{parsed.port}" if parsed.port else ""
-    return f"{parsed.scheme}://{host}{port}".rstrip("/")
+    return f"{parsed.scheme}://{parsed.hostname}{port}".rstrip("/")
 
 
 def _same_origin(origin: str, target: str) -> bool:
@@ -226,29 +296,52 @@ def _dotdot_left(path: str) -> bool:
     return any(part == ".." for part in str(path).split("/"))
 
 
-def normalize_file_path(value: str) -> str | None:
-    """Lexical normpath, then realpath for absolute paths.
+def _decode_percent(value: str) -> str | None:
+    if "\x00" in value or "\\" in value or "+" in value or _bad_percent(value):
+        return None
+    out = bytearray()
+    i = 0
+    while i < len(value):
+        if value[i] != "%":
+            out.extend(value[i].encode("utf-8"))
+            i += 1
+            continue
+        out.append(int(value[i + 1 : i + 3], 16))
+        i += 3
+    return out.decode("utf-8")
 
-    A ``..`` segment that is still present after that is refused. Callers
-    compare the result with a segment boundary.
+
+def normalize_file_path(value: str, base: str) -> str | None:
+    """Resolve a file scope against ``base``.
+
+    Relative paths use ``realpath(base/path)``. Absolute paths use
+    ``realpath``. ``normpath`` runs first. A ``..`` segment that is still
+    present, or a relative path whose real path leaves ``base``, is refused.
     """
-    text = unquote(str(value or "").strip())
-    if not text or "\x00" in text:
+    if not isinstance(value, str) or not value or value != value.strip():
+        return None
+    text = _decode_percent(value)
+    if text is None:
         return None
     lexical = os.path.normpath(text)
+    if not lexical or lexical == "." or _dotdot_left(lexical):
+        return None
+    root = os.path.realpath(base)
     if os.path.isabs(lexical):
         resolved = os.path.realpath(lexical)
     else:
-        resolved = lexical
-    if not resolved or resolved == "." or _dotdot_left(resolved):
+        resolved = os.path.realpath(os.path.join(root, lexical))
+        if resolved != root and not resolved.startswith(root.rstrip("/") + "/"):
+            return None
+    if not resolved or _dotdot_left(resolved):
         return None
     return resolved
 
 
-def file_within(scope: str, target: str) -> bool:
-    """True when ``target`` is ``scope`` or a child path, after resolution."""
-    left = normalize_file_path(scope)
-    right = normalize_file_path(target)
+def file_within(scope: str, target: str, base: str) -> bool:
+    """True when ``target`` is ``scope`` or a child path, after realpath."""
+    left = normalize_file_path(scope, base)
+    right = normalize_file_path(target, base)
     if left is None or right is None:
         return False
     if left == right:
@@ -260,12 +353,18 @@ def file_within(scope: str, target: str) -> bool:
 
 
 def collapse_url_path(path: str) -> str | None:
-    """Resolve ``.`` and ``..`` in a URL path. ``..`` above the root is refused."""
-    raw = unquote(str(path or "/"))
-    if "\x00" in raw:
+    """Resolve ``.`` and ``..`` in a URL path.
+
+    A backslash is refused before the split, so ``..\\admin`` cannot survive
+    as a literal segment. ``..`` above the root is refused rather than clamped.
+    """
+    if not isinstance(path, str):
+        return None
+    decoded = _decode_percent(path)
+    if decoded is None:
         return None
     parts: list[str] = []
-    for seg in raw.split("/"):
+    for seg in decoded.split("/"):
         if seg in {"", "."}:
             continue
         if seg == "..":
@@ -282,18 +381,21 @@ def collapse_url_path(path: str) -> str | None:
 
 def url_scope(value: str) -> tuple[str, str] | None:
     """Return ``(origin, path)``. An empty URL path is the origin root ``/``."""
-    text = str(value or "").strip()
-    if not text:
+    if url_rejected(value):
         return None
+    text = value.strip()
     if "://" not in text:
         path = collapse_url_path(text if text.startswith("/") else "/" + text)
         if path is None:
             return None
         return ("", path)
-    path = collapse_url_path(urlparse(text).path or "/")
+    path = collapse_url_path(_url_path(text) or "/")
     if path is None:
         return None
-    return (_origin_of(text), path)
+    origin = _origin_of(text)
+    if not origin:
+        return None
+    return (origin, path)
 
 
 def url_within(scope: str, target: str) -> bool:
@@ -310,10 +412,22 @@ def url_within(scope: str, target: str) -> bool:
     return bool(prefix) and right[1].startswith(prefix + "/")
 
 
+def parse_expires_token(token: str) -> int:
+    """Accept only a canonical integer token. ``2000000000.0`` is refused."""
+    if not isinstance(token, str) or not re.fullmatch(r"0|[1-9][0-9]{0,9}", token):
+        raise ValueError("expires")
+    value = int(token)
+    if value > 4_000_000_000:
+        raise ValueError("expires")
+    return value
+
+
 def parse_expires(value: Any) -> int | None:
     """Unix seconds, or None when the grant does not expire. Bad values raise."""
     if value is None or value == "":
         return None
+    if isinstance(value, str):
+        return parse_expires_token(value)
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError("expires")
     if value < 0 or value > 4_000_000_000:
@@ -321,12 +435,19 @@ def parse_expires(value: Any) -> int | None:
     return value
 
 
-def scope_covers(kind: str, resource: str, target: str, *, allow_all: bool = False) -> bool:
+def scope_covers(
+    kind: str,
+    resource: str,
+    target: str,
+    *,
+    allow_all: bool = False,
+    file_base: str | None = None,
+) -> bool:
     """Whether a verified grant covers ``target``. ``*`` is not a wildcard."""
     if allow_all:
         return True
     if kind == "file":
-        return file_within(resource, target)
+        return file_within(resource, target, file_base or os.getcwd())
     return url_within(resource, target)
 
 
@@ -340,9 +461,11 @@ class CapabilitySandbox:
         authorizer_key: bytes | str | None = None,
         authorizer_id: str | None = None,
         configure_from_env: bool = False,
+        file_base: str | None = None,
     ) -> None:
         self.ledger = ledger
         self.grants: list[dict[str, Any]] = []
+        self.file_base = os.path.realpath(file_base or os.getcwd())
         key_raw = authorizer_key
         id_raw = authorizer_id
         if configure_from_env:
@@ -363,6 +486,8 @@ class CapabilitySandbox:
             "storage": "origin",
             "file": False,
             "tracker_detection": False,
+            "revocation": "none",
+            "limit": REPLAY_LIMIT,
             "note": "Default deny for mesh and local apps. Not a blocklist and not a tracker detector.",
         }
 
@@ -494,6 +619,9 @@ class CapabilitySandbox:
             "authorizer_verified": True,
             "receipt": rec,
             "keys_leave_node": False,
+            "revocation": "none",
+            "expires": expires_n,
+            "limit": REPLAY_LIMIT,
         }
 
     def _row_verified(self, row: dict[str, Any]) -> bool:
@@ -522,15 +650,21 @@ class CapabilitySandbox:
                 continue
             if not self._row_verified(row):
                 continue
-            if scope_covers(kind, str(row.get("resource") or ""), target, allow_all=row.get("allow_all") is True):
+            if scope_covers(
+                kind,
+                str(row.get("resource") or ""),
+                target,
+                allow_all=row.get("allow_all") is True,
+                file_base=self.file_base,
+            ):
                 return row
         return None
 
     def check(self, origin: str, kind: str, target: str, *, tab_id: str | None = None) -> dict[str, Any]:
         norm = _KINDS.get(str(kind or "").strip().lower(), "")
         origin_n = _origin_of(origin)
-        target_s = str(target or "").strip()
-        if not norm or not origin_n or not target_s:
+        target_s = str(target or "")
+        if not norm or not origin_n or not target_s.strip():
             rec = self.ledger.append("capability_check", {"ok": False, "reason": "bad_grant"}, tab_id=tab_id)
             return {"ok": False, "code": REFUSE, "reason": "bad_grant", "receipt": rec}
 
@@ -582,7 +716,7 @@ class CapabilitySandbox:
             {"ok": False, "code": REFUSE, "reason": reason, "origin": origin, "kind": kind, "target": target},
             tab_id=tab_id,
         )
-        return {
+        out = {
             "ok": False,
             "allowed": False,
             "code": REFUSE,
@@ -593,6 +727,10 @@ class CapabilitySandbox:
             "receipt": rec,
             "keys_leave_node": False,
         }
+        if kind == "file":
+            out["path_check"] = FILE_PATH_CHECK
+            out["path_check_note"] = FILE_PATH_NOTE
+        return out
 
     def _allow(self, grant: dict[str, Any], origin: str, kind: str, target: str, tab_id: str | None) -> dict[str, Any]:
         rec = self.ledger.append(
@@ -600,7 +738,7 @@ class CapabilitySandbox:
             {"ok": True, "origin": origin, "kind": kind, "target": target, "grant": grant["receipt"]["hash"]},
             tab_id=tab_id,
         )
-        return {
+        out = {
             "ok": True,
             "allowed": True,
             "origin": origin,
@@ -610,3 +748,7 @@ class CapabilitySandbox:
             "check_receipt": rec,
             "keys_leave_node": False,
         }
+        if kind == "file":
+            out["path_check"] = FILE_PATH_CHECK
+            out["path_check_note"] = FILE_PATH_NOTE
+        return out
