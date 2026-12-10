@@ -10,12 +10,14 @@ import pytest
 from azbrowser.engine import Engine
 from azbrowser.receipts import Ledger
 from azbrowser.sandbox import (
+    _decode_percent,
     authorizer_mac,
     collapse_url_path,
     grant_binding,
     normalize_file_path,
     parse_expires,
     parse_expires_token,
+    url_rejected,
     url_within,
 )
 
@@ -160,6 +162,74 @@ def test_stored_grant_expiry_and_origin_are_checked(tmp_path):
         }
     )
     assert eng.capability_check({"origin": ORIGIN, "kind": "file", "target": "/tmp/docs/note.txt"})["reason"] == "file_not_granted"
+
+
+def test_parser_guards_are_each_visible():
+    assert url_rejected("https://files.example/a\\b") is True
+    assert url_rejected(" https://files.example/v1") is True
+    assert url_rejected("https://files.example/v1 ") is True
+    assert url_rejected("https://files.example/%zz") is True
+    assert url_rejected("https://files.example/%c0%ae") is True
+    assert collapse_url_path("/v1/..\\admin") is None
+    assert collapse_url_path("/a+b") is None
+    assert collapse_url_path("/a\x00b") is None
+    assert collapse_url_path("/v1/%zz") is None
+    assert _decode_percent("a\\b") is None
+    assert _decode_percent("a+b") is None
+    assert _decode_percent("a\x00b") is None
+    assert _decode_percent("%zz") is None
+    assert normalize_file_path(" /tmp/docs", "/tmp") is None
+
+
+def test_bad_targets_refuse_with_a_receipt(tmp_path):
+    eng = _engine(file_base=str(tmp_path))
+    mac = authorizer_mac(KEY, VECTORS["authorizer"], ORIGIN, "file", "docs")
+    assert eng.capability_grant(
+        {"origin": ORIGIN, "capability": "file", "resource": "docs", "authorizer_mac": mac}
+    )["ok"] is True
+    for kind, target in (
+        ("fetch", "https://files.example:99999/v1"),
+        ("fetch", "https://files.example:abc/v1"),
+        ("network", "https://files.example\uff0fv1"),
+        ("file", "docs/%00.txt"),
+    ):
+        out = eng.capability_check({"origin": ORIGIN, "kind": kind, "target": target})
+        assert out["ok"] is False, target
+        assert out["receipt"]["action"] == "capability_check"
+        assert out["receipt"]["hash"]
+
+
+def test_symlink_dotdot_and_absolute_realpath(tmp_path):
+    base = tmp_path / "base"
+    docs = base / "docs"
+    secret = tmp_path / "secret"
+    docs.mkdir(parents=True)
+    secret.mkdir()
+    (secret / "zz.txt").write_text("no", encoding="utf-8")
+    (docs / "link").symlink_to(Path("../../secret"), target_is_directory=True)
+    (docs / "out").symlink_to(secret / "zz.txt")
+    eng = _engine(file_base=str(base))
+    mac = authorizer_mac(KEY, VECTORS["authorizer"], ORIGIN, "file", "docs")
+    assert eng.capability_grant(
+        {"origin": ORIGIN, "capability": "file", "resource": "docs", "authorizer_mac": mac}
+    )["ok"] is True
+    for target in ("docs/link/../zz.txt", "docs/link/%2e%2e/zz.txt", "docs/out"):
+        denied = eng.capability_check({"origin": ORIGIN, "kind": "file", "target": target})
+        assert denied["reason"] == "file_not_granted", target
+        assert "decision" in denied["path_check_note"]
+        assert "hardlink" in denied["path_check_note"]
+    absolute = str(docs)
+    abs_mac = authorizer_mac(KEY, VECTORS["authorizer"], ORIGIN, "file", absolute)
+    assert eng.capability_grant(
+        {"origin": ORIGIN, "capability": "file", "resource": absolute, "authorizer_mac": abs_mac}
+    )["ok"] is True
+    for target in (
+        str(docs / "link" / ".." / "zz.txt"),
+        absolute + "/link/%2e%2e/zz.txt",
+        str(docs / "out"),
+    ):
+        denied = eng.capability_check({"origin": ORIGIN, "kind": "file", "target": target})
+        assert denied["reason"] == "file_not_granted", target
 
 
 def test_relative_symlink_cannot_leave_the_grant(tmp_path):

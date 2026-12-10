@@ -21,8 +21,6 @@ import os
 import re
 import time
 from typing import Any
-from urllib.parse import urlparse
-
 from .names import REFUSE
 from .receipts import Ledger
 
@@ -40,8 +38,9 @@ REPLAY_LIMIT = (
 )
 FILE_PATH_CHECK = "realpath"
 FILE_PATH_NOTE = (
-    "The local shell resolves file paths with realpath against a fixed base. "
-    "A path that leaves that scope is refused."
+    "The local shell resolves each file path with realpath, one segment at a time, "
+    "against a fixed base. Resolution happens only when the decision is made. "
+    "A symlink that leaves the scope is refused. A hardlink to a file outside the scope is not detected."
 )
 _HOST_DOTS = ("\u3002", "\uff0e", "\uff61")
 _HEX = set("0123456789abcdefABCDEF")
@@ -115,51 +114,99 @@ def _bad_percent(value: str) -> bool:
     return False
 
 
+def _has_controls(value: str) -> bool:
+    return any(ch in value for ch in "\t\r\n")
+
+
+def _split_rest(rest: str) -> tuple[str, str]:
+    """Authority ends at ``/``, ``?``, ``#``, or ``\\``. An empty path is ``/``."""
+    cut = len(rest)
+    for sep in "/?#\\":
+        idx = rest.find(sep)
+        if idx != -1 and idx < cut:
+            cut = idx
+    authority = rest[:cut]
+    tail = rest[cut:]
+    if tail.startswith("/"):
+        path = tail.split("?", 1)[0].split("#", 1)[0]
+        return authority, path or "/"
+    return authority, "/"
+
+
+def _authority_rejected(authority: str) -> bool:
+    if not authority or "@" in authority or _has_controls(authority):
+        return True
+    if any(dot in authority for dot in _HOST_DOTS) or "\uff0f" in authority:
+        return True
+    if not re.fullmatch(r"[A-Za-z0-9._-]+(?::[0-9]+)?", authority):
+        return True
+    if ":" not in authority:
+        return False
+    _host, port = authority.rsplit(":", 1)
+    if port == "" or not _host:
+        return True
+    if len(port) > 1 and port.startswith("0"):
+        return True
+    if int(port) > 65535:
+        return True
+    return False
+
+
+def _split_url(value: str) -> tuple[str, str, str] | None:
+    if not isinstance(value, str) or "://" not in value:
+        return None
+    scheme, rest = value.split("://", 1)
+    if not scheme:
+        return None
+    authority, path = _split_rest(rest)
+    return scheme, authority, path
+
+
 def _url_path(value: str) -> str:
     if "://" not in value:
         return value.split("?", 1)[0].split("#", 1)[0]
-    rest = value.split("://", 1)[1]
-    if "/" not in rest:
+    parts = _split_url(value)
+    if parts is None:
         return ""
-    return "/" + rest.split("/", 1)[1].split("?", 1)[0].split("#", 1)[0]
+    return parts[2]
 
 
 def url_rejected(value: str) -> bool:
     """Refuse URL text Python and the Worker do not parse the same way.
 
-    A backslash, userinfo, leading or trailing space, NUL, '+' in the path,
-    a broken percent-escape, or an ideographic dot in the host is refused
-    outright. AZ Browser does not try to guess a browser's reading of it.
+    Tab, CR, LF, a backslash, userinfo, leading or trailing space, NUL,
+    '+' in the path, a broken percent-escape, an ideographic dot in the
+    host, an empty port, or a leading-zero port is refused. AZ Browser
+    does not guess a second reading of the string.
     """
     if not isinstance(value, str) or not value or value != value.strip():
         return True
-    if "\x00" in value or "\\" in value or _bad_percent(value):
+    if _has_controls(value) or "\x00" in value or "\\" in value or _bad_percent(value):
         return True
     if "+" in _url_path(value):
         return True
     if "://" not in value:
         return False
-    rest = value.split("://", 1)[1]
-    authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
-    if "@" in authority or any(dot in authority for dot in _HOST_DOTS):
+    parts = _split_url(value)
+    if parts is None or _authority_rejected(parts[1]):
         return True
     return False
 
 
 def _origin_of(target: str) -> str:
     raw = str(target or "")
-    if url_rejected(raw):
+    try:
+        if url_rejected(raw):
+            return ""
+        if "://" not in raw:
+            return raw.strip().rstrip("/")
+        parts = _split_url(raw)
+        if parts is None or _authority_rejected(parts[1]):
+            return ""
+        scheme, authority, _path = parts
+        return f"{scheme.lower()}://{authority.lower()}"
+    except (ValueError, OSError, UnicodeError):
         return ""
-    text = raw.strip()
-    if "://" not in text:
-        return text.rstrip("/")
-    parsed = urlparse(text)
-    if not parsed.scheme or not parsed.hostname:
-        return ""
-    if parsed.scheme in {"aziel", "azbrowser"}:
-        return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
-    port = f":{parsed.port}" if parsed.port else ""
-    return f"{parsed.scheme}://{parsed.hostname}{port}".rstrip("/")
 
 
 def _same_origin(origin: str, target: str) -> bool:
@@ -297,7 +344,13 @@ def _dotdot_left(path: str) -> bool:
 
 
 def _decode_percent(value: str) -> str | None:
-    if "\x00" in value or "\\" in value or "+" in value or _bad_percent(value):
+    if (
+        "\x00" in value
+        or "\\" in value
+        or "+" in value
+        or _has_controls(value)
+        or _bad_percent(value)
+    ):
         return None
     out = bytearray()
     i = 0
@@ -306,36 +359,64 @@ def _decode_percent(value: str) -> str | None:
             out.extend(value[i].encode("utf-8"))
             i += 1
             continue
-        out.append(int(value[i + 1 : i + 3], 16))
+        pair = value[i + 1 : i + 3]
+        if len(pair) != 2 or pair[0] not in _HEX or pair[1] not in _HEX:
+            return None
+        out.append(int(pair, 16))
         i += 3
-    return out.decode("utf-8")
+    try:
+        text = out.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if "\x00" in text:
+        return None
+    return text
+
+
+def _resolve_file_segments(text: str, base: str) -> str | None:
+    """Walk ``text`` one segment at a time. ``..`` is the parent of the real path.
+
+    ``normpath`` must not run first: it would hide a symlink before realpath.
+    """
+    if "\x00" in text:
+        return None
+    root = os.path.realpath(base)
+    absolute = text.startswith("/")
+    current = "/" if absolute else root
+    for seg in text.split("/"):
+        if seg in {"", "."}:
+            continue
+        if seg == "..":
+            if os.path.lexists(current):
+                current = os.path.realpath(current)
+            current = "/" if current == "/" else (os.path.dirname(current.rstrip("/")) or "/")
+            continue
+        nxt = "/" + seg if current == "/" else current.rstrip("/") + "/" + seg
+        if os.path.lexists(nxt):
+            current = os.path.realpath(nxt)
+        else:
+            parent = os.path.realpath(current) if os.path.lexists(current) else current
+            current = "/" + seg if parent == "/" else parent.rstrip("/") + "/" + seg
+    if "\x00" in current or _dotdot_left(current):
+        return None
+    if not absolute:
+        prefix = root.rstrip("/")
+        if current != root and not current.startswith(prefix + "/"):
+            return None
+    return current
 
 
 def normalize_file_path(value: str, base: str) -> str | None:
-    """Resolve a file scope against ``base``.
-
-    Relative paths use ``realpath(base/path)``. Absolute paths use
-    ``realpath``. ``normpath`` runs first. A ``..`` segment that is still
-    present, or a relative path whose real path leaves ``base``, is refused.
-    """
+    """Resolve a file scope against ``base`` without a lexical ``..`` collapse."""
     if not isinstance(value, str) or not value or value != value.strip():
         return None
     text = _decode_percent(value)
     if text is None:
         return None
-    lexical = os.path.normpath(text)
-    if not lexical or lexical == "." or _dotdot_left(lexical):
+    try:
+        return _resolve_file_segments(text, base)
+    except (ValueError, OSError, UnicodeError):
         return None
-    root = os.path.realpath(base)
-    if os.path.isabs(lexical):
-        resolved = os.path.realpath(lexical)
-    else:
-        resolved = os.path.realpath(os.path.join(root, lexical))
-        if resolved != root and not resolved.startswith(root.rstrip("/") + "/"):
-            return None
-    if not resolved or _dotdot_left(resolved):
-        return None
-    return resolved
 
 
 def file_within(scope: str, target: str, base: str) -> bool:
@@ -668,6 +749,12 @@ class CapabilitySandbox:
             rec = self.ledger.append("capability_check", {"ok": False, "reason": "bad_grant"}, tab_id=tab_id)
             return {"ok": False, "code": REFUSE, "reason": "bad_grant", "receipt": rec}
 
+        try:
+            return self._check_parsed(norm, origin_n, target_s, tab_id)
+        except (ValueError, OSError, UnicodeError):
+            return self._deny("bad_grant", origin_n, norm, target_s, tab_id)
+
+    def _check_parsed(self, norm: str, origin_n: str, target_s: str, tab_id: str | None) -> dict[str, Any]:
         if norm == "storage" and _same_origin(origin_n, target_s):
             rec = self.ledger.append(
                 "capability_check",

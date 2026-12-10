@@ -259,20 +259,23 @@ hex of at least 32 digits). The authorizer id defaults to `operator`
 again before it allows the request, so a hash chain alone does not
 prove who authorized the grant.
 
-The local shell resolves every file path with `normpath` and `realpath`
-against a fixed base, including relative paths. A symlink that leaves
-the scope is refused. The Worker has no filesystem access, so its file
-check is lexical only: the decision says so, and the host must enforce
-the real path. Both compare on a segment boundary. The target must
-equal the scope or begin with the scope plus `/`. A `..` segment that
-remains after resolution is refused.
+The local shell resolves every file path one segment at a time with
+`realpath` against a fixed base. It does not collapse `..` before that
+walk, so a symlink followed by `..` cannot hide a path outside the
+scope. That resolution happens only when the decision is made: the
+path can change before a later use. A hardlink to a file outside the
+scope is not detected. The Worker has no filesystem access, so its
+file check is lexical only. The decision says so, and the host must
+enforce the real path. Both compare on a segment boundary. The target
+must equal the scope or begin with the scope plus `/`.
 
-URL paths drop dot segments before that boundary check. A backslash,
-userinfo, leading or trailing space, NUL, `+` in the path, a broken
-percent-escape such as `%zz` or `%c0%ae`, or an ideographic dot in the
-host is refused. AZ Browser does not guess a second reading of those
-strings. `..` that would climb above the URL root is refused rather
-than clamped. A resource of `*` does not match every target.
+The authority of a URL ends at `/`, `?`, `#`, or `\`, and an empty path
+is `/`. Tab, CR, LF, a backslash, userinfo, leading or trailing space,
+NUL, `+` in the path, a broken percent-escape such as `%zz` or
+`%c0%ae`, an ideographic dot in the host, an empty port, and a
+leading-zero port are refused. AZ Browser does not guess a second
+reading of those strings. `..` that would climb above the URL root is
+refused rather than clamped. A resource of `*` does not match every target.
 `allow_all: true` is an explicit opt-in, and it has to be inside the
 HMAC. Optional `expires` is a unix second inside the same HMAC; a past
 value is `grant_expired`. A decimal such as `2000000000.0` is refused.

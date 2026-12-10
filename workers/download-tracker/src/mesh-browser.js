@@ -1479,23 +1479,50 @@ function badPercent(value) {
   return false;
 }
 
+function hasControls(value) {
+  return /[\t\r\n]/.test(String(value));
+}
+
+function splitRest(rest) {
+  let cut = rest.length;
+  for (const sep of ["/", "?", "#", "\\"]) {
+    const idx = rest.indexOf(sep);
+    if (idx !== -1 && idx < cut) cut = idx;
+  }
+  const authority = rest.slice(0, cut);
+  const tail = rest.slice(cut);
+  if (tail.startsWith("/")) return { authority, path: tail.split("?")[0].split("#")[0] || "/" };
+  return { authority, path: "/" };
+}
+
 function urlPathOf(value) {
   const text = String(value);
   if (!text.includes("://")) return text.split("?")[0].split("#")[0];
   const rest = text.split("://")[1] || "";
-  if (!rest.includes("/")) return "";
-  return "/" + rest.split("/").slice(1).join("/").split("?")[0].split("#")[0];
+  return splitRest(rest).path;
+}
+
+function authorityRejected(authority) {
+  if (!authority || authority.includes("@") || hasControls(authority)) return true;
+  if (HOST_DOTS.some((dot) => authority.includes(dot)) || authority.includes("\uff0f")) return true;
+  if (!/^[A-Za-z0-9._-]+(?::[0-9]+)?$/.test(authority)) return true;
+  if (!authority.includes(":")) return false;
+  const port = authority.slice(authority.lastIndexOf(":") + 1);
+  const host = authority.slice(0, authority.lastIndexOf(":"));
+  if (!host || port === "" || !/^[0-9]+$/.test(port)) return true;
+  if (port.length > 1 && port.startsWith("0")) return true;
+  if (Number(port) > 65535) return true;
+  return false;
 }
 
 export function urlRejected(value) {
   if (typeof value !== "string" || !value || value !== value.trim()) return true;
-  if (value.includes("\0") || value.includes("\\") || badPercent(value)) return true;
+  if (hasControls(value) || value.includes("\0") || value.includes("\\") || badPercent(value)) return true;
   if (urlPathOf(value).includes("+")) return true;
   if (!value.includes("://")) return false;
   const rest = value.split("://")[1] || "";
-  const authority = rest.split("/")[0].split("?")[0].split("#")[0];
-  if (authority.includes("@") || HOST_DOTS.some((dot) => authority.includes(dot))) return true;
-  return false;
+  if (!rest.split("://")[0] && value.startsWith("://")) return true;
+  return authorityRejected(splitRest(rest).authority);
 }
 
 export function parseExpiresToken(token) {
@@ -1507,11 +1534,19 @@ export function parseExpiresToken(token) {
 
 function decodePercent(value) {
   const text = String(value);
-  if (text.includes("\0") || text.includes("\\") || text.includes("+") || badPercent(text)) return null;
+  if (
+    text.includes("\0")
+    || text.includes("\\")
+    || text.includes("+")
+    || hasControls(text)
+    || badPercent(text)
+  ) return null;
   const bytes = utf8Bytes(text);
   if (!bytes) return null;
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
+    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
+    if (decoded.includes("\0")) return null;
+    return decoded;
   } catch {
     return null;
   }
@@ -1580,8 +1615,8 @@ function rawOrigin(value) {
   const mark = value.indexOf("://");
   const scheme = value.slice(0, mark).toLowerCase();
   const rest = value.slice(mark + 3);
-  const authority = rest.split("/")[0].split("?")[0].split("#")[0].toLowerCase();
-  if (!scheme || !authority) return "";
+  const authority = splitRest(rest).authority.toLowerCase();
+  if (!scheme || !authority || authorityRejected(authority)) return "";
   return scheme + "://" + authority;
 }
 
@@ -1687,9 +1722,10 @@ export async function capabilityDecision(grants, origin, kind, target, authorize
   const targetS = String(target || "");
   if (!norm || !originN || !targetS.trim()) return annotate({ ok: false, code: REFUSE, reason: "bad_grant" }, norm);
   const targetOrigin = originOf(targetS);
-  if (norm === "storage" && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "storage" };
+  const rejectedUrl = targetS.includes("://") && urlRejected(targetS);
+  if (norm === "storage" && !rejectedUrl && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "storage" };
   if (norm === "storage") return { ok: false, code: REFUSE, reason: "storage_outside_origin", origin: originN, kind: norm, target: targetS };
-  if (norm === "fetch" && !urlRejected(targetS) && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "fetch" };
+  if (norm === "fetch" && !rejectedUrl && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "fetch" };
   let grant = null;
   for (const row of grants || []) {
     if (row.origin !== originN || row.capability !== norm) continue;
@@ -1703,7 +1739,7 @@ export async function capabilityDecision(grants, origin, kind, target, authorize
   if (norm === "network" && originN !== targetOrigin && !grant) {
     return { ok: false, code: REFUSE, reason: "network_not_granted", origin: originN, kind: norm, target: targetS };
   }
-  if (norm === "network" && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "network" };
+  if (norm === "network" && !rejectedUrl && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "network" };
   if (!grant) return { ok: false, code: REFUSE, reason: "network_not_granted", origin: originN, kind: norm, target: targetS };
   return annotate({ ok: true, allowed: true, origin: originN, kind: norm, target: targetS, grant }, norm);
 }

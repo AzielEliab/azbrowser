@@ -9,6 +9,7 @@ import {
   collapseUrlPath,
   grantBinding,
   parseExpiresToken,
+  urlRejected,
   urlWithin,
   WORKER_FILE_NOTE,
 } from "../workers/download-tracker/src/mesh-browser.js";
@@ -160,6 +161,22 @@ const denied = await dispatch("capability_check", {
 assert.equal(denied.path_check, "lexical");
 assert.match(denied.path_check_note, /lexical only/);
 assert.match(denied.path_check_note, /host must enforce the real path/);
+
+assert.equal(urlRejected(" https://files.example/v1"), true);
+assert.equal(urlRejected("https://files.example/v1 "), true);
+assert.equal(urlRejected("https://files.example/a\\b"), true);
+assert.equal(urlRejected("https://files.example/%zz"), true);
+assert.equal(urlRejected("https://files.example/v1/%c0%ae"), true);
+assert.equal(collapseUrlPath("/v1/..\\admin"), null);
+assert.equal(collapseUrlPath("/a+b"), null);
+assert.equal(collapseUrlPath("/a\u0000b"), null);
+assert.equal(collapseUrlPath("/v1/%zz"), null);
+assert.equal(collapseUrlPath("/v1/%c0%ae"), null);
+const nulFile = await dispatch("capability_check", {
+  origin, kind: "file", target: "docs/%00.txt",
+}, "nul-file");
+assert.equal(nulFile.ok, false);
+assert.equal(nulFile.receipt.action, "capability_check");
 
 setGrantAuthorizer(null);
 console.log("worker grant scope vectors ok");
