@@ -21,6 +21,7 @@ import {
   SKILL_MD,
   VERSION,
   dispatch,
+  setGrantAuthorizer,
 } from "./engine.js";
 import { classifyV1Path, doorTargetUrl, runtimeOrigin } from "./door.js";
 import { meshOpenApiPaths, meshPointer } from "./mesh.js";
@@ -74,7 +75,7 @@ function toolDefs() {
     scrub: "Strip scripts/embeds from HTML.",
     ethics_gate: "Classify a query without searching.",
     resolve: "Resolve a .aziel name or handle through the mesh ledger. .az outside the Cap-7 / AZ.* allowlist stays on normal DNS.",
-    capability_grant: "Grant one mesh or local-app capability. Recorded as a hash-chained receipt. Keys stay on the local node.",
+    capability_grant: "Grant one mesh or local-app capability. AZ Browser accepts it only when the authorizer HMAC verifies against the configured key. The hash chain records the grant. The handle key stays on the local node.",
     capability_check: "Check a network, fetch, storage, or file request against the capability sandbox.",
     local_app: "Open a local qnm-node or local FragGate app tab. Data stays on this machine.",
     peer_block: "Block one mesh handle on this node. Receipted. Does not cut off any other node.",
@@ -312,10 +313,14 @@ export async function handleRuntimeApi(request, url, env) {
       configured,
       l0: runtimeOrigin(env),
     }));
+    const authorizerKey = env && typeof env.AZBROWSER_GRANT_AUTHORIZER_KEY === "string" ? env.AZBROWSER_GRANT_AUTHORIZER_KEY : "";
+    const authorizerId = env && typeof env.AZBROWSER_GRANT_AUTHORIZER_ID === "string" ? env.AZBROWSER_GRANT_AUTHORIZER_ID : "";
+    setGrantAuthorizer(authorizerKey ? { key: authorizerKey, id: authorizerId } : null);
     let out;
     try {
       out = await dispatch(classified.op, body || {}, body && body.session_id);
     } finally {
+      setGrantAuthorizer(null);
       setRelayReadImpl(null);
     }
     return json(out, out.ok === false && out.code === "FG-HALLUC-TOOL" ? 404 : 200);

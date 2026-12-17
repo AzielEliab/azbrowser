@@ -248,13 +248,74 @@ Mesh origins (`aziel://<handle>`) and local apps
 - local files
 
 Own-origin storage and same-origin fetch are allowed and receipted.
-Anything else needs `capability_grant`. The grant is an append-only
-`azbrowser.receipt` (`capability_grant`). A later `capability_check`
-that matches returns that grant receipt. The handle key is not used
-to sign the grant in this process: `node_signature` is null and
-`keys_leave_node` is false. When qnm-node grows a sign-on-node op,
-the adapter can attach the returned signature without ever receiving
-the key.
+Anything else needs `capability_grant`. AZ Browser accepts that grant
+only when an HMAC binds the authorizer id, origin, capability, and
+resource, and that HMAC verifies against the configured authorizer key
+(`AZBROWSER_GRANT_AUTHORIZER_KEY`, at least 16 bytes, or even-length
+hex of at least 32 digits). The authorizer id defaults to `operator`
+(`AZBROWSER_GRANT_AUTHORIZER_ID`). A missing key is
+`authorizer_unconfigured`. A bad or missing HMAC is
+`unverified_authorizer`. `capability_check` verifies the same HMAC
+again before it allows the request, so a hash chain alone does not
+prove who authorized the grant.
+
+The local shell resolves every file path one segment at a time with
+`realpath` against a fixed base. It does not collapse `..` before that
+walk, so a symlink followed by `..` cannot hide a path outside the
+scope. That resolution happens only when the decision is made: the
+path can change before a later use. A hardlink to a file outside the
+scope is not detected. The Worker has no filesystem access, so its
+file check is lexical only. The decision says so, and the host must
+enforce the real path. Both compare on a segment boundary. The target
+must equal the scope or begin with the scope plus `/`.
+
+The authority of a URL ends at `/`, `?`, `#`, or `\`, and an empty path
+is `/`. The scheme separator is the first `://` only. A later `://` stays
+in the path, so `https://h/public/x://../../../secret` scores as `/secret`
+and does not match a `/public` grant. Empty segments stay in the path:
+`//public` is not `/public`, and the scope check does not delete them to
+form an allowed prefix. `.` and `..` are resolved with those segments
+kept. Every C0 control and DEL is refused anywhere in the grant or
+target text. Python and the Worker use that same set: they also refuse
+a leading or trailing edge character, including space, the Unicode
+spaces `strip` removes, and U+FEFF, instead of stripping different
+characters. A backslash, userinfo, `+` in the path, a broken
+percent-escape such as `%zz` or `%c0%ae`, an ideographic dot in the
+host, an empty port, and a leading-zero port are refused. An encoded
+slash (`%2f`), an encoded backslash (`%5c`), a double-encoded dot or
+slash (`%252e`, `%252f`), a percent-encoded C0 control or DEL, and a
+dot segment with a `;` parameter (`..;`) are refused. A literal percent
+(`50%25`, `%25`, `50%25off`) stays allowed. A second decode that fails
+is not treated as a double encoding. Triple-encoded dots and Unicode
+look-alike dots and slashes stay literal path text.
+The host still ends at `?` or `#`, so `https://files.example?/v1/x`
+is path `/`. AZ Browser does not guess a second
+reading of those strings. `..` that would climb above the URL root is
+refused rather than clamped. A resource of `*` does not match every target.
+`allow_all: true` is an explicit opt-in, and it has to be inside the
+HMAC. Optional `expires` is a unix second inside the same HMAC; a past
+value is `grant_expired`. A decimal such as `2000000000.0` is refused.
+
+Correction 2026-12-17. A path segment that becomes `.`, `..`, or a
+dot segment with a `;` parameter after every U+FEFF is removed is
+refused. The check covers a literal U+FEFF in the segment and a
+percent-encoded BOM (`%EF%BB%BF`), including a BOM that shows up only
+after a second decode. While a grant URL segment is scored, Python
+and the Worker both keep that character through percent-decoding and
+then apply the same removal check, so a decoder that strips a leading
+U+FEFF cannot treat the segment as `..` while the grant allows it.
+A literal percent (`50%25`, `%25`,
+`50%25off`) stays allowed.
+
+A grant HMAC can be presented again. AZ Browser has no revocation list.
+A grant with no `expires` does not expire.
+
+The grant is still an append-only
+`azbrowser.receipt` (`capability_grant`). The handle key is not the
+authorizer key and is not used here: `node_signature` is null and
+`keys_leave_node` is false. The grant request cannot supply the
+authorizer key. When qnm-node grows a sign-on-node op, the adapter can
+attach the returned handle signature without ever receiving the key.
 
 This sandbox is what stops mesh apps from calling trackers or loading
 injected third-party ads. It is not a detector and it does not claim
