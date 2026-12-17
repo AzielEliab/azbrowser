@@ -170,6 +170,17 @@ const bomGrant = await dispatch("capability_grant", {
 assert.equal(bomGrant.reason, "bad_grant");
 assert.equal(normalizeFilePath("/tmp/docs\ufeff"), null);
 assert.equal(normalizeFilePath("/tmp/docs\u001c"), null);
+for (const code of vectors.control_codes) {
+  for (const token of ["%" + code.toString(16).padStart(2, "0"), "%" + code.toString(16).toUpperCase().padStart(2, "0")]) {
+    const target = "https://h/public/a" + token + "b";
+    assert.equal(urlRejected(target), true, token);
+    const out = await dispatch("capability_check", {
+      origin, kind: "fetch", target,
+    }, controlGrant.session_id);
+    assert.equal(out.ok, false, token);
+    assert.notEqual(out.allowed, true, token);
+  }
+}
 
 assert.equal(collapseUrlPath("/../admin"), null);
 

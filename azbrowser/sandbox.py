@@ -197,12 +197,21 @@ def _url_path(value: str) -> str:
     return parts[2]
 
 
+def _dangerous_segment(text: str) -> bool:
+    """True for a dot segment, a separator, or a dot segment with a ``;`` parameter."""
+    if "/" in text or "\\" in text:
+        return True
+    return text.split(";", 1)[0] in {".", ".."}
+
+
 def _ambiguous_url_path(path: str) -> bool:
     """True when a server can read the path differently from WHATWG.
 
-    A single ``%2e`` still resolves as a dot. An encoded slash or
-    backslash, a second encoding of ``.`` ``/`` or ``\\``, and a dot
-    segment with a ``;`` parameter are refused instead of guessed.
+    A single ``%2e`` still resolves as a dot. A literal ``%25`` stays a
+    percent sign: a second decode that fails is not a double encoding
+    unless the once-decoded segment is already dangerous. ``%252e`` and
+    ``%252f`` still decode to a dot or a slash and are refused. An
+    encoded slash or backslash and ``..;`` are refused.
     """
     for seg in path.split("/"):
         if not seg:
@@ -221,7 +230,11 @@ def _ambiguous_url_path(path: str) -> bool:
         if "%" not in once:
             continue
         twice = _decode_percent(once)
-        if twice is None or twice in {".", ".."} or "/" in twice or "\\" in twice:
+        if twice is None:
+            if _dangerous_segment(once):
+                return True
+            continue
+        if _dangerous_segment(twice):
             return True
     return False
 
@@ -234,7 +247,9 @@ def url_rejected(value: str) -> bool:
     ideographic dot in the host, an empty port, or a leading-zero port
     is refused. The path is the text after the first ``://``, so a later
     ``://`` cannot hide a ``+``. An encoded slash, an encoded backslash,
-    a double-encoded dot, and ``..;`` are refused. AZ Browser does not
+    a double-encoded dot or slash (``%252e``, ``%252f``), a
+    percent-encoded C0 control or DEL, and ``..;`` are refused. A
+    literal percent (``%25``) is not a double encoding. AZ Browser does not
     guess a second reading of the string.
     """
     if _forbidden_grant_text(value):

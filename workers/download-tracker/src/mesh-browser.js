@@ -1538,6 +1538,12 @@ function authorityRejected(authority) {
   return false;
 }
 
+function dangerousSegment(text) {
+  if (text.includes("/") || text.includes("\\")) return true;
+  const name = text.split(";")[0];
+  return name === "." || name === "..";
+}
+
 function ambiguousUrlPath(path) {
   const parts = String(path).split("/");
   for (const seg of parts) {
@@ -1551,7 +1557,11 @@ function ambiguousUrlPath(path) {
     if ((name === "." || name === "..") && once !== name) return true;
     if (!once.includes("%")) continue;
     const twice = decodePercent(once);
-    if (twice == null || twice === "." || twice === ".." || twice.includes("/") || twice.includes("\\")) return true;
+    if (twice == null) {
+      if (dangerousSegment(once)) return true;
+      continue;
+    }
+    if (dangerousSegment(twice)) return true;
   }
   return false;
 }

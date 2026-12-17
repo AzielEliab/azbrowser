@@ -282,8 +282,12 @@ spaces `strip` removes, and U+FEFF, instead of stripping different
 characters. A backslash, userinfo, `+` in the path, a broken
 percent-escape such as `%zz` or `%c0%ae`, an ideographic dot in the
 host, an empty port, and a leading-zero port are refused. An encoded
-slash (`%2f`), an encoded backslash (`%5c`), a double-encoded dot
-(`%252e`), and a dot segment with a `;` parameter (`..;`) are refused.
+slash (`%2f`), an encoded backslash (`%5c`), a double-encoded dot or
+slash (`%252e`, `%252f`), a percent-encoded C0 control or DEL, and a
+dot segment with a `;` parameter (`..;`) are refused. A literal percent
+(`50%25`, `%25`, `50%25off`) stays allowed. A second decode that fails
+is not treated as a double encoding. Triple-encoded dots and Unicode
+look-alike dots and slashes stay literal path text.
 The host still ends at `?` or `#`, so `https://files.example?/v1/x`
 is path `/`. AZ Browser does not guess a second
 reading of those strings. `..` that would climb above the URL root is

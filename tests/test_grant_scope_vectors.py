@@ -184,6 +184,13 @@ def test_every_control_and_shared_edge_is_refused():
     assert bom["reason"] == "bad_grant"
     assert normalize_file_path("/tmp/docs\ufeff", "/tmp") is None
     assert normalize_file_path("/tmp/docs\u001c", "/tmp") is None
+    for code in VECTORS["control_codes"]:
+        for token in (f"%{code:02x}", f"%{code:02X}"):
+            target = f"https://h/public/a{token}b"
+            assert url_rejected(target) is True, token
+            out = eng.capability_check({"origin": ORIGIN, "kind": "fetch", "target": target})
+            assert out["ok"] is False, token
+            assert out.get("allowed") is not True, token
 
 
 def test_dotdot_above_root_and_leftover_dotdot(tmp_path):
