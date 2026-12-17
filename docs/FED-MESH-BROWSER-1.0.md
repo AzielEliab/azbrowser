@@ -275,10 +275,17 @@ in the path, so `https://h/public/x://../../../secret` scores as `/secret`
 and does not match a `/public` grant. Empty segments stay in the path:
 `//public` is not `/public`, and the scope check does not delete them to
 form an allowed prefix. `.` and `..` are resolved with those segments
-kept. Tab, CR, LF, a backslash, userinfo, leading or trailing space,
-NUL, `+` in the path, a broken percent-escape such as `%zz` or
-`%c0%ae`, an ideographic dot in the host, an empty port, and a
-leading-zero port are refused. AZ Browser does not guess a second
+kept. Every C0 control and DEL is refused anywhere in the grant or
+target text. Python and the Worker use that same set: they also refuse
+a leading or trailing edge character, including space, the Unicode
+spaces `strip` removes, and U+FEFF, instead of stripping different
+characters. A backslash, userinfo, `+` in the path, a broken
+percent-escape such as `%zz` or `%c0%ae`, an ideographic dot in the
+host, an empty port, and a leading-zero port are refused. An encoded
+slash (`%2f`), an encoded backslash (`%5c`), a double-encoded dot
+(`%252e`), and a dot segment with a `;` parameter (`..;`) are refused.
+The host still ends at `?` or `#`, so `https://files.example?/v1/x`
+is path `/`. AZ Browser does not guess a second
 reading of those strings. `..` that would climb above the URL root is
 refused rather than clamped. A resource of `*` does not match every target.
 `allow_all: true` is an explicit opt-in, and it has to be inside the

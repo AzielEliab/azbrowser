@@ -9,6 +9,7 @@ import {
   collapseUrlPath,
   grantBinding,
   parseExpiresToken,
+  normalizeFilePath,
   urlPathOf,
   urlRejected,
   urlScope,
@@ -122,6 +123,53 @@ for (const row of vectors.collapsed_paths) {
 for (const row of vectors.url_guards) {
   assert.equal(urlRejected(row.value), row.rejected, row.id);
 }
+
+assert.deepEqual(vectors.control_codes, [...Array(32).keys(), 127]);
+assert.deepEqual(vectors.edge_codes, [
+  0x20, 0x85, 0xa0, 0x1680, ...Array.from({ length: 11 }, (_, i) => 0x2000 + i),
+  0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+]);
+const controlMac = await authorizerMac(key, vectors.authorizer, origin, "fetch", "https://h/public");
+const controlGrant = await dispatch("capability_grant", {
+  origin,
+  capability: "fetch",
+  resource: "https://h/public",
+  authorizer_mac: controlMac,
+}, "controls");
+assert.equal(controlGrant.ok, true);
+for (const code of vectors.control_codes) {
+  const ch = String.fromCharCode(code);
+  const trailing = "https://h/public/.." + ch;
+  const inside = "https://h/a" + ch + "b";
+  assert.equal(urlRejected(trailing), true, code.toString(16));
+  assert.equal(urlRejected(inside), true, code.toString(16));
+  const out = await dispatch("capability_check", {
+    origin, kind: "fetch", target: trailing,
+  }, controlGrant.session_id);
+  assert.equal(out.ok, false, code.toString(16));
+  assert.notEqual(out.allowed, true, code.toString(16));
+  const dirty = await dispatch("capability_grant", {
+    origin,
+    capability: "fetch",
+    resource: "https://h/public" + ch,
+    authorizer_mac: "ab".repeat(32),
+  }, "dirty-" + code);
+  assert.equal(dirty.reason, "bad_grant", code.toString(16));
+}
+for (const code of vectors.edge_codes) {
+  const ch = String.fromCharCode(code);
+  assert.equal(urlRejected(ch + "https://h/public"), true, code.toString(16));
+  assert.equal(urlRejected("https://h/public" + ch), true, code.toString(16));
+}
+const bomGrant = await dispatch("capability_grant", {
+  origin,
+  capability: "fetch",
+  resource: "https://h/public\ufeff",
+  authorizer_mac: "ab".repeat(32),
+}, "bom-grant");
+assert.equal(bomGrant.reason, "bad_grant");
+assert.equal(normalizeFilePath("/tmp/docs\ufeff"), null);
+assert.equal(normalizeFilePath("/tmp/docs\u001c"), null);
 
 assert.equal(collapseUrlPath("/../admin"), null);
 

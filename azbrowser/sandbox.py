@@ -114,8 +114,34 @@ def _bad_percent(value: str) -> bool:
     return False
 
 
+# Characters either Python str.strip or JavaScript String.trim would drop at
+# the ends, except the C0 controls, which are refused anywhere. U+FEFF is
+# the one JavaScript drops and Python does not.
+_EDGE = frozenset(
+    "\u0020\u0085\u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
 def _has_controls(value: str) -> bool:
-    return any(ch in value for ch in "\t\r\n")
+    """True for any C0 control or DEL. Tab, CR, and LF are not the whole set."""
+    return any(ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in value)
+
+
+def _forbidden_grant_text(value: str) -> bool:
+    """True when Python and the Worker must both refuse this grant text.
+
+    C0 and DEL are refused anywhere, not only where strip or trim would
+    notice them. Leading or trailing edge characters are refused rather
+    than stripped, so the two runtimes cannot drop different characters
+    before the HMAC or the path check.
+    """
+    if not isinstance(value, str) or not value:
+        return True
+    if _has_controls(value):
+        return True
+    return value[0] in _EDGE or value[-1] in _EDGE
 
 
 def _split_rest(rest: str) -> tuple[str, str]:
@@ -171,20 +197,52 @@ def _url_path(value: str) -> str:
     return parts[2]
 
 
+def _ambiguous_url_path(path: str) -> bool:
+    """True when a server can read the path differently from WHATWG.
+
+    A single ``%2e`` still resolves as a dot. An encoded slash or
+    backslash, a second encoding of ``.`` ``/`` or ``\\``, and a dot
+    segment with a ``;`` parameter are refused instead of guessed.
+    """
+    for seg in path.split("/"):
+        if not seg:
+            continue
+        lower = seg.lower()
+        if "%2f" in lower or "%5c" in lower:
+            return True
+        once = _decode_percent(seg)
+        if once is None:
+            return True
+        if "\\" in once:
+            return True
+        name = once.split(";", 1)[0]
+        if name in {".", ".."} and once != name:
+            return True
+        if "%" not in once:
+            continue
+        twice = _decode_percent(once)
+        if twice is None or twice in {".", ".."} or "/" in twice or "\\" in twice:
+            return True
+    return False
+
+
 def url_rejected(value: str) -> bool:
     """Refuse URL text Python and the Worker do not parse the same way.
 
-    Tab, CR, LF, a backslash, userinfo, leading or trailing space, NUL,
-    '+' in the path, a broken percent-escape, an ideographic dot in the
-    host, an empty port, or a leading-zero port is refused. The path is
-    the text after the first ``://``, so a later ``://`` cannot hide a
-    ``+``. AZ Browser does not guess a second reading of the string.
+    Every C0 control and DEL, a leading or trailing edge character, a
+    backslash, userinfo, '+' in the path, a broken percent-escape, an
+    ideographic dot in the host, an empty port, or a leading-zero port
+    is refused. The path is the text after the first ``://``, so a later
+    ``://`` cannot hide a ``+``. An encoded slash, an encoded backslash,
+    a double-encoded dot, and ``..;`` are refused. AZ Browser does not
+    guess a second reading of the string.
     """
-    if not isinstance(value, str) or not value or value != value.strip():
+    if _forbidden_grant_text(value):
         return True
-    if _has_controls(value) or "\x00" in value or "\\" in value or _bad_percent(value):
+    if "\\" in value or _bad_percent(value):
         return True
-    if "+" in _url_path(value):
+    path = _url_path(value) if "://" in value else value.split("?", 1)[0].split("#", 1)[0]
+    if "+" in path or _ambiguous_url_path(path):
         return True
     if "://" not in value:
         return False
@@ -313,7 +371,9 @@ def authorizer_mac(
     if not kind:
         raise ValueError("unknown capability")
     origin_n = _origin_of(origin)
-    resource_n = str(resource or "").strip()
+    resource_n = str(resource or "")
+    if _forbidden_grant_text(resource_n):
+        raise ValueError("authorizer, origin, and resource are required")
     ident = parse_authorizer_id(authorizer)
     if not origin_n or not resource_n or not ident:
         raise ValueError("authorizer, origin, and resource are required")
@@ -369,7 +429,7 @@ def _decode_percent(value: str) -> str | None:
         text = out.decode("utf-8")
     except UnicodeDecodeError:
         return None
-    if "\x00" in text:
+    if _has_controls(text):
         return None
     return text
 
@@ -409,7 +469,7 @@ def _resolve_file_segments(text: str, base: str) -> str | None:
 
 def normalize_file_path(value: str, base: str) -> str | None:
     """Resolve a file scope against ``base`` without a lexical ``..`` collapse."""
-    if not isinstance(value, str) or not value or value != value.strip():
+    if _forbidden_grant_text(value):
         return None
     text = _decode_percent(value)
     if text is None:
@@ -627,8 +687,8 @@ class CapabilitySandbox:
     ) -> dict[str, Any]:
         kind = _KINDS.get(str(capability or "").strip().lower())
         origin_n = _origin_of(origin)
-        resource_n = str(resource or "").strip()
-        if not kind or not origin_n or not resource_n:
+        resource_n = str(resource or "")
+        if not kind or not origin_n or _forbidden_grant_text(resource_n):
             return self._refuse_grant("bad_grant", origin_n, tab_id=tab_id)
         try:
             expires_n = parse_expires(expires)
@@ -757,7 +817,7 @@ class CapabilitySandbox:
         norm = _KINDS.get(str(kind or "").strip().lower(), "")
         origin_n = _origin_of(origin)
         target_s = str(target or "")
-        if not norm or not origin_n or not target_s.strip():
+        if not norm or not origin_n or _forbidden_grant_text(target_s):
             rec = self.ledger.append("capability_check", {"ok": False, "reason": "bad_grant"}, tab_id=tab_id)
             return {"ok": False, "code": REFUSE, "reason": "bad_grant", "receipt": rec}
 

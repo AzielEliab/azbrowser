@@ -1479,8 +1479,24 @@ function badPercent(value) {
   return false;
 }
 
+// Characters either Python str.strip or JavaScript trim would drop at the
+// ends, except C0 controls, which are refused anywhere. U+FEFF is the one
+// JavaScript drops and Python does not.
+const EDGE = "\u0020\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+
 function hasControls(value) {
-  return /[\t\r\n]/.test(String(value));
+  const text = String(value);
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function forbiddenGrantText(value) {
+  if (typeof value !== "string" || !value) return true;
+  if (hasControls(value)) return true;
+  return EDGE.includes(value[0]) || EDGE.includes(value[value.length - 1]);
 }
 
 function splitRest(rest) {
@@ -1522,11 +1538,29 @@ function authorityRejected(authority) {
   return false;
 }
 
+function ambiguousUrlPath(path) {
+  const parts = String(path).split("/");
+  for (const seg of parts) {
+    if (!seg) continue;
+    const lower = seg.toLowerCase();
+    if (lower.includes("%2f") || lower.includes("%5c")) return true;
+    const once = decodePercent(seg);
+    if (once == null) return true;
+    if (once.includes("\\")) return true;
+    const name = once.split(";")[0];
+    if ((name === "." || name === "..") && once !== name) return true;
+    if (!once.includes("%")) continue;
+    const twice = decodePercent(once);
+    if (twice == null || twice === "." || twice === ".." || twice.includes("/") || twice.includes("\\")) return true;
+  }
+  return false;
+}
+
 export function urlRejected(value) {
-  if (typeof value !== "string" || !value || value !== value.trim()) return true;
-  if (hasControls(value) || value.includes("\0") || value.includes("\\") || badPercent(value)) return true;
+  if (forbiddenGrantText(value)) return true;
+  if (value.includes("\\") || badPercent(value)) return true;
   const path = urlPathOf(value);
-  if (path.includes("+")) return true;
+  if (path.includes("+") || ambiguousUrlPath(path)) return true;
   const parts = schemeSplit(value);
   if (!parts) return false;
   if (!parts.scheme) return true;
@@ -1553,7 +1587,7 @@ function decodePercent(value) {
   if (!bytes) return null;
   try {
     const decoded = new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
-    if (decoded.includes("\0")) return null;
+    if (hasControls(decoded)) return null;
     return decoded;
   } catch {
     return null;
@@ -1565,7 +1599,7 @@ function dotdotLeft(path) {
 }
 
 export function normalizeFilePath(value) {
-  if (typeof value !== "string" || !value || value !== value.trim()) return null;
+  if (forbiddenGrantText(value)) return null;
   const text = decodePercent(value);
   if (text == null) return null;
   const absolute = text.startsWith("/");
@@ -1693,7 +1727,10 @@ export async function authorizerMac(key, authorizer, origin, capability, resourc
   const raw = parseAuthorizerKey(key);
   const kind = GRANT_KINDS[String(capability || "").trim().toLowerCase()] || "";
   const originN = originOf(origin);
-  const resourceN = String(resource || "").trim();
+  const resourceN = String(resource || "");
+  if (forbiddenGrantText(resourceN)) {
+    throw new Error("authorizer mac needs a key, authorizer, origin, capability, and resource");
+  }
   const ident = parseAuthorizerId(authorizer);
   if (!raw || !kind || !originN || !resourceN || !ident) {
     throw new Error("authorizer mac needs a key, authorizer, origin, capability, and resource");
@@ -1735,7 +1772,7 @@ export async function capabilityDecision(grants, origin, kind, target, authorize
   const norm = GRANT_KINDS[String(kind || "").toLowerCase()] || "";
   const originN = originOf(origin);
   const targetS = String(target || "");
-  if (!norm || !originN || !targetS.trim()) return annotate({ ok: false, code: REFUSE, reason: "bad_grant" }, norm);
+  if (!norm || !originN || forbiddenGrantText(targetS)) return annotate({ ok: false, code: REFUSE, reason: "bad_grant" }, norm);
   const targetOrigin = originOf(targetS);
   const rejectedUrl = targetS.includes("://") && urlRejected(targetS);
   if (norm === "storage" && !rejectedUrl && originN === targetOrigin) return { ok: true, allowed: true, origin: originN, kind: "storage" };

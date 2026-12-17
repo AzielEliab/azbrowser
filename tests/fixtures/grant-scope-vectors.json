@@ -50,7 +50,13 @@
     {"id": "embedded-scheme-traversal", "kind": "fetch", "resource": "https://h/public", "target": "https://h/public/x://../../../secret", "expect": "deny"},
     {"id": "embedded-scheme-real-path", "kind": "fetch", "resource": "https://h/secret", "target": "https://h/public/x://../../../secret", "expect": "allow"},
     {"id": "encoded-scheme-traversal", "kind": "fetch", "resource": "https://h/public", "target": "https://h/public/x%3a%2f%2f..%2f..%2f..%2fsecret", "expect": "deny"},
-    {"id": "encoded-scheme-real-path", "kind": "fetch", "resource": "https://h/secret", "target": "https://h/public/x%3a%2f%2f..%2f..%2f..%2fsecret", "expect": "allow"},
+    {"id": "encoded-scheme-real-path", "kind": "fetch", "resource": "https://h/secret", "target": "https://h/public/x%3a%2f%2f..%2f..%2f..%2fsecret", "expect": "deny"},
+    {"id": "encoded-slash-under-decoded-path", "kind": "fetch", "resource": "https://h/secret", "target": "https://h/public/foo%2f..%2f..%2fsecret", "expect": "deny"},
+    {"id": "double-encoded-dot", "kind": "fetch", "resource": "https://h/public", "target": "https://h/public/%252e%252e/secret", "expect": "deny"},
+    {"id": "semicolon-dotdot", "kind": "fetch", "resource": "https://h/public", "target": "https://h/public/..;/secret", "expect": "deny"},
+    {"id": "encoded-backslash", "kind": "fetch", "resource": "https://h/public", "target": "https://h/public/%5c../secret", "expect": "deny"},
+    {"id": "single-encoded-dot-escapes", "kind": "fetch", "resource": "https://h/public", "target": "https://h/public/%2e%2e/secret", "expect": "deny"},
+    {"id": "single-encoded-dot-real-path", "kind": "fetch", "resource": "https://h/secret", "target": "https://h/public/%2e%2e/secret", "expect": "allow"},
     {"id": "plus-after-embedded-scheme", "kind": "fetch", "resource": "https://files.example/v1", "target": "https://files.example/v1/x://a+b", "expect": "deny"},
     {"id": "empty-segment-not-prefix", "kind": "network", "resource": "https://h/public", "target": "https://h//public", "expect": "deny"},
     {"id": "empty-segment-child", "kind": "network", "resource": "https://h//public", "target": "https://h//public/file", "expect": "allow"},
@@ -62,8 +68,11 @@
   "parsed_urls": [
     {"id": "embedded-scheme-traversal", "value": "https://h/public/x://../../../secret", "raw_path": "/public/x://../../../secret", "origin": "https://h", "path": "/secret"},
     {"id": "embedded-scheme-query", "value": "https://h/public/x://../../../secret?q=1", "raw_path": "/public/x://../../../secret", "origin": "https://h", "path": "/secret"},
-    {"id": "encoded-scheme-traversal", "value": "https://h/public/x%3a%2f%2f..%2f..%2f..%2fsecret", "raw_path": "/public/x%3a%2f%2f..%2f..%2f..%2fsecret", "origin": "https://h", "path": "/secret"},
     {"id": "empty-segment", "value": "https://h//public", "raw_path": "//public", "origin": "https://h", "path": "//public"},
+    {"id": "query-ends-host", "value": "https://files.example?/v1/x", "raw_path": "/", "origin": "https://files.example", "path": "/"},
+    {"id": "fragment-ends-host", "value": "https://files.example#/v1/x", "raw_path": "/", "origin": "https://files.example", "path": "/"},
+    {"id": "query-after-path", "value": "https://files.example/v1/ok?q=1", "raw_path": "/v1/ok", "origin": "https://files.example", "path": "/v1/ok"},
+    {"id": "fragment-after-path", "value": "https://files.example/v1/ok#frag", "raw_path": "/v1/ok", "origin": "https://files.example", "path": "/v1/ok"},
     {"id": "trailing-empty", "value": "https://h/public/", "raw_path": "/public/", "origin": "https://h", "path": "/public/"},
     {"id": "dot-inside", "value": "https://files.example/v1/../admin", "raw_path": "/v1/../admin", "origin": "https://files.example", "path": "/admin"}
   ],
@@ -109,6 +118,21 @@
     {"id": "port-ok", "value": "https://files.example:443/v1", "rejected": false},
     {"id": "path-only", "value": "/v1/ok", "rejected": false},
     {"id": "embedded-scheme-is-a-path", "value": "https://h/public/x://../../../secret", "rejected": false},
-    {"id": "empty-segment-is-a-path", "value": "https://h//public", "rejected": false}
-  ]
+    {"id": "empty-segment-is-a-path", "value": "https://h//public", "rejected": false},
+    {"id": "trailing-bom", "value": "https://h/public\ufeff", "rejected": true},
+    {"id": "leading-bom", "value": "\ufeffhttps://h/public", "rejected": true},
+    {"id": "trailing-nel", "value": "https://h/public\u0085", "rejected": true},
+    {"id": "trailing-nbsp", "value": "https://h/public\u00a0", "rejected": true},
+    {"id": "trailing-file-separator", "value": "https://h/public\u001c", "rejected": true},
+    {"id": "dot-segment-c0", "value": "https://h/public/..\u0001", "rejected": true},
+    {"id": "encoded-slash", "value": "https://h/public/foo%2f..%2f..%2fsecret", "rejected": true},
+    {"id": "double-encoded-dot", "value": "https://h/public/%252e%252e/secret", "rejected": true},
+    {"id": "semicolon-dotdot", "value": "https://h/public/..;/secret", "rejected": true},
+    {"id": "encoded-backslash", "value": "https://h/public/%5c../secret", "rejected": true},
+    {"id": "single-encoded-dot", "value": "https://h/public/%2e%2e/secret", "rejected": false},
+    {"id": "query-ends-host", "value": "https://files.example?/v1/x", "rejected": false},
+    {"id": "fragment-ends-host", "value": "https://files.example#/v1/x", "rejected": false}
+  ],
+  "control_codes": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,127],
+  "edge_codes": [32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279]
 }

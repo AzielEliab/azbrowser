@@ -12,6 +12,7 @@ import {
   capabilityDecision,
   grantPayloadHasSecret,
   authorizerMacMatches,
+  forbiddenGrantText,
   parseAuthorizerKey,
   parseAuthorizerId,
   parseExpiresToken,
@@ -1098,9 +1099,9 @@ async function dispatchInner(op, payload, sessionId) {
     }
     const origin = originOf((payload && payload.origin) || "");
     const capability = String((payload && (payload.capability || payload.kind)) || "").toLowerCase();
-    const resource = String((payload && (payload.resource || payload.target)) || "").trim();
+    const resource = String((payload && (payload.resource || payload.target)) || "");
     const kind = { network: "network", net: "network", fetch: "fetch", cross_origin: "fetch", storage: "storage", file: "file" }[capability];
-    if (!kind || !origin || !resource) {
+    if (!kind || !origin || forbiddenGrantText(resource)) {
       const rec = await appendReceipt(session, "capability_grant", { ok: false, reason: "bad_grant" });
       return { ok: false, code: "FG-GATE-REFUSE", reason: "bad_grant", receipt: rec, session_id: session.id, limitation: LIMITATION, display: displayOf("Blocked", "FG-GATE-REFUSE — bad_grant", [["reason", "bad_grant"]]) };
     }

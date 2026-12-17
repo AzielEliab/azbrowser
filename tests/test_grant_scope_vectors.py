@@ -141,6 +141,51 @@ def test_parsed_urls_and_guards_are_pinned():
         assert url_rejected(row["value"]) is row["rejected"], row["id"]
 
 
+def test_every_control_and_shared_edge_is_refused():
+    assert VECTORS["control_codes"] == list(range(32)) + [127]
+    assert VECTORS["edge_codes"] == [
+        0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF,
+    ]
+    eng = _engine()
+    mac = authorizer_mac(KEY, VECTORS["authorizer"], ORIGIN, "fetch", "https://h/public")
+    assert eng.capability_grant(
+        {"origin": ORIGIN, "capability": "fetch", "resource": "https://h/public", "authorizer_mac": mac}
+    )["ok"] is True
+    for code in VECTORS["control_codes"]:
+        ch = chr(code)
+        trailing = "https://h/public/.." + ch
+        inside = "https://h/a" + ch + "b"
+        assert url_rejected(trailing) is True, hex(code)
+        assert url_rejected(inside) is True, hex(code)
+        out = eng.capability_check({"origin": ORIGIN, "kind": "fetch", "target": trailing})
+        assert out["ok"] is False, hex(code)
+        assert out.get("allowed") is not True, hex(code)
+        dirty = eng.capability_grant(
+            {
+                "origin": ORIGIN,
+                "capability": "fetch",
+                "resource": "https://h/public" + ch,
+                "authorizer_mac": "ab" * 32,
+            }
+        )
+        assert dirty["reason"] == "bad_grant", hex(code)
+    for code in VECTORS["edge_codes"]:
+        ch = chr(code)
+        assert url_rejected(ch + "https://h/public") is True, hex(code)
+        assert url_rejected("https://h/public" + ch) is True, hex(code)
+    bom = eng.capability_grant(
+        {
+            "origin": ORIGIN,
+            "capability": "fetch",
+            "resource": "https://h/public\ufeff",
+            "authorizer_mac": "ab" * 32,
+        }
+    )
+    assert bom["reason"] == "bad_grant"
+    assert normalize_file_path("/tmp/docs\ufeff", "/tmp") is None
+    assert normalize_file_path("/tmp/docs\u001c", "/tmp") is None
+
+
 def test_dotdot_above_root_and_leftover_dotdot(tmp_path):
     assert collapse_url_path("/../admin") is None
     assert normalize_file_path("../../etc/passwd", str(tmp_path)) is None
