@@ -1495,11 +1495,18 @@ function splitRest(rest) {
   return { authority, path: "/" };
 }
 
-function urlPathOf(value) {
+function schemeSplit(value) {
   const text = String(value);
-  if (!text.includes("://")) return text.split("?")[0].split("#")[0];
-  const rest = text.split("://")[1] || "";
-  return splitRest(rest).path;
+  const mark = text.indexOf("://");
+  if (mark === -1) return null;
+  return { scheme: text.slice(0, mark), rest: text.slice(mark + 3) };
+}
+
+export function urlPathOf(value) {
+  const text = String(value);
+  const parts = schemeSplit(text);
+  if (!parts) return text.split("?")[0].split("#")[0];
+  return splitRest(parts.rest).path;
 }
 
 function authorityRejected(authority) {
@@ -1518,11 +1525,12 @@ function authorityRejected(authority) {
 export function urlRejected(value) {
   if (typeof value !== "string" || !value || value !== value.trim()) return true;
   if (hasControls(value) || value.includes("\0") || value.includes("\\") || badPercent(value)) return true;
-  if (urlPathOf(value).includes("+")) return true;
-  if (!value.includes("://")) return false;
-  const rest = value.split("://")[1] || "";
-  if (!rest.split("://")[0] && value.startsWith("://")) return true;
-  return authorityRejected(splitRest(rest).authority);
+  const path = urlPathOf(value);
+  if (path.includes("+")) return true;
+  const parts = schemeSplit(value);
+  if (!parts) return false;
+  if (!parts.scheme) return true;
+  return authorityRejected(splitRest(parts.rest).authority);
 }
 
 export function parseExpiresToken(token) {
@@ -1596,9 +1604,13 @@ export function collapseUrlPath(path) {
   if (typeof path !== "string") return null;
   const decoded = decodePercent(path);
   if (decoded == null) return null;
+  const absolute = decoded.startsWith("/");
   const parts = [];
-  for (const seg of decoded.split("/")) {
-    if (seg === "" || seg === ".") continue;
+  const segs = decoded.split("/");
+  for (let i = 0; i < segs.length; i += 1) {
+    const seg = segs[i];
+    if (seg === ".") continue;
+    if (seg === "" && i === 0 && absolute) continue;
     if (seg === "..") {
       if (!parts.length) return null;
       parts.pop();
@@ -1611,13 +1623,19 @@ export function collapseUrlPath(path) {
   return collapsed;
 }
 
+function urlPathWithin(scope, target) {
+  if (scope === "/") return true;
+  if (scope === target) return true;
+  const directory = scope.endsWith("/") ? scope : scope + "/";
+  return target.startsWith(directory);
+}
+
 function rawOrigin(value) {
-  const mark = value.indexOf("://");
-  const scheme = value.slice(0, mark).toLowerCase();
-  const rest = value.slice(mark + 3);
-  const authority = splitRest(rest).authority.toLowerCase();
-  if (!scheme || !authority || authorityRejected(authority)) return "";
-  return scheme + "://" + authority;
+  const parts = schemeSplit(value);
+  if (!parts || !parts.scheme) return "";
+  const authority = splitRest(parts.rest).authority.toLowerCase();
+  if (!authority || authorityRejected(authority)) return "";
+  return parts.scheme.toLowerCase() + "://" + authority;
 }
 
 export function urlScope(value) {
@@ -1644,10 +1662,7 @@ export function urlWithin(scope, target) {
     return false;
   }
   if (!left || !right || left[0] !== right[0]) return false;
-  if (left[1] === "/") return true;
-  if (left[1] === right[1]) return true;
-  const prefix = left[1].replace(/\/$/, "");
-  return Boolean(prefix) && right[1].startsWith(prefix + "/");
+  return urlPathWithin(left[1], right[1]);
 }
 
 export function scopeCovers(kind, resource, target, allowAll = false) {

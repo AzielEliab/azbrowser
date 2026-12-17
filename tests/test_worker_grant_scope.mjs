@@ -9,7 +9,9 @@ import {
   collapseUrlPath,
   grantBinding,
   parseExpiresToken,
+  urlPathOf,
   urlRejected,
+  urlScope,
   urlWithin,
   WORKER_FILE_NOTE,
 } from "../workers/download-tracker/src/mesh-browser.js";
@@ -107,6 +109,19 @@ const fraction = await dispatch("capability_grant", {
   authorizer_mac: bare,
 }, "expires-fraction");
 assert.equal(fraction.reason, "bad_grant");
+
+for (const row of vectors.parsed_urls) {
+  assert.equal(urlRejected(row.value), false, row.id);
+  assert.equal(urlPathOf(row.value), row.raw_path, row.id);
+  assert.equal(collapseUrlPath(row.raw_path), row.path, row.id);
+  assert.deepEqual(urlScope(row.value), [row.origin, row.path], row.id);
+}
+for (const row of vectors.collapsed_paths) {
+  assert.equal(collapseUrlPath(row.path), row.expect, row.id);
+}
+for (const row of vectors.url_guards) {
+  assert.equal(urlRejected(row.value), row.rejected, row.id);
+}
 
 assert.equal(collapseUrlPath("/../admin"), null);
 

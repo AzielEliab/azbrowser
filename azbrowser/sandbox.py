@@ -176,8 +176,9 @@ def url_rejected(value: str) -> bool:
 
     Tab, CR, LF, a backslash, userinfo, leading or trailing space, NUL,
     '+' in the path, a broken percent-escape, an ideographic dot in the
-    host, an empty port, or a leading-zero port is refused. AZ Browser
-    does not guess a second reading of the string.
+    host, an empty port, or a leading-zero port is refused. The path is
+    the text after the first ``://``, so a later ``://`` cannot hide a
+    ``+``. AZ Browser does not guess a second reading of the string.
     """
     if not isinstance(value, str) or not value or value != value.strip():
         return True
@@ -434,19 +435,25 @@ def file_within(scope: str, target: str, base: str) -> bool:
 
 
 def collapse_url_path(path: str) -> str | None:
-    """Resolve ``.`` and ``..`` in a URL path.
+    """Resolve ``.`` and ``..`` without deleting empty segments.
 
-    A backslash is refused before the split, so ``..\\admin`` cannot survive
-    as a literal segment. ``..`` above the root is refused rather than clamped.
+    The first slash of an absolute path is not a segment. Later empty
+    segments stay, so ``//public`` is not ``/public``. ``..`` pops one
+    segment, including an empty one. A backslash is refused before the
+    split, so ``..\\admin`` cannot survive as a literal segment. ``..``
+    above the root is refused rather than clamped.
     """
     if not isinstance(path, str):
         return None
     decoded = _decode_percent(path)
     if decoded is None:
         return None
+    absolute = decoded.startswith("/")
     parts: list[str] = []
-    for seg in decoded.split("/"):
-        if seg in {"", "."}:
+    for index, seg in enumerate(decoded.split("/")):
+        if seg == ".":
+            continue
+        if seg == "" and index == 0 and absolute:
             continue
         if seg == "..":
             if not parts:
@@ -458,6 +465,16 @@ def collapse_url_path(path: str) -> str | None:
     if _dotdot_left(collapsed):
         return None
     return collapsed
+
+
+def _url_path_within(scope: str, target: str) -> bool:
+    """True when ``target`` is ``scope`` or a child. Empty segments stay."""
+    if scope == "/":
+        return True
+    if scope == target:
+        return True
+    directory = scope if scope.endswith("/") else scope + "/"
+    return target.startswith(directory)
 
 
 def url_scope(value: str) -> tuple[str, str] | None:
@@ -485,12 +502,7 @@ def url_within(scope: str, target: str) -> bool:
     right = url_scope(target)
     if left is None or right is None or left[0] != right[0]:
         return False
-    if left[1] == "/":
-        return True
-    if left[1] == right[1]:
-        return True
-    prefix = left[1].rstrip("/")
-    return bool(prefix) and right[1].startswith(prefix + "/")
+    return _url_path_within(left[1], right[1])
 
 
 def parse_expires_token(token: str) -> int:

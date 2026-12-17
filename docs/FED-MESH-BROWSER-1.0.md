@@ -270,7 +270,12 @@ enforce the real path. Both compare on a segment boundary. The target
 must equal the scope or begin with the scope plus `/`.
 
 The authority of a URL ends at `/`, `?`, `#`, or `\`, and an empty path
-is `/`. Tab, CR, LF, a backslash, userinfo, leading or trailing space,
+is `/`. The scheme separator is the first `://` only. A later `://` stays
+in the path, so `https://h/public/x://../../../secret` scores as `/secret`
+and does not match a `/public` grant. Empty segments stay in the path:
+`//public` is not `/public`, and the scope check does not delete them to
+form an allowed prefix. `.` and `..` are resolved with those segments
+kept. Tab, CR, LF, a backslash, userinfo, leading or trailing space,
 NUL, `+` in the path, a broken percent-escape such as `%zz` or
 `%c0%ae`, an ideographic dot in the host, an empty port, and a
 leading-zero port are refused. AZ Browser does not guess a second

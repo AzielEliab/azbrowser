@@ -11,6 +11,7 @@ from azbrowser.engine import Engine
 from azbrowser.receipts import Ledger
 from azbrowser.sandbox import (
     _decode_percent,
+    _url_path,
     authorizer_mac,
     collapse_url_path,
     grant_binding,
@@ -18,6 +19,7 @@ from azbrowser.sandbox import (
     parse_expires,
     parse_expires_token,
     url_rejected,
+    url_scope,
     url_within,
 )
 
@@ -125,6 +127,18 @@ def test_expires_tokens_and_float():
         }
     )
     assert out["reason"] == "bad_grant"
+
+
+def test_parsed_urls_and_guards_are_pinned():
+    for row in VECTORS["parsed_urls"]:
+        assert url_rejected(row["value"]) is False, row["id"]
+        assert _url_path(row["value"]) == row["raw_path"], row["id"]
+        assert collapse_url_path(row["raw_path"]) == row["path"], row["id"]
+        assert url_scope(row["value"]) == (row["origin"], row["path"]), row["id"]
+    for row in VECTORS["collapsed_paths"]:
+        assert collapse_url_path(row["path"]) == row["expect"], row["id"]
+    for row in VECTORS["url_guards"]:
+        assert url_rejected(row["value"]) is row["rejected"], row["id"]
 
 
 def test_dotdot_above_root_and_leftover_dotdot(tmp_path):
