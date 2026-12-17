@@ -298,6 +298,41 @@ def test_symlink_dotdot_and_absolute_realpath(tmp_path):
         assert denied["reason"] == "file_not_granted", target
 
 
+def test_interior_bom_segments_fail_closed():
+    """U+FEFF inside a segment is the same refusal on both engines.
+
+    Dropping every U+FEFF must not leave ``.``, ``..``, or a dot segment
+    with a ``;`` parameter. That includes a literal BOM, ``%EF%BB%BF``,
+    and a second decode. ``%25`` and ``50%25`` stay allowed. ``..;`` stays
+    refused. The ``..;/../secret`` form must not collapse to ``/public/secret``.
+    """
+    scope = "https://h/public"
+    assert _decode_percent("\ufeff..;") == "\ufeff..;"
+    assert _decode_percent("%EF%BB%BF..;") == "\ufeff..;"
+    assert _decode_percent("%25EF%25BB%25BF..;") == "%EF%BB%BF..;"
+    assert _decode_percent("%25") == "%"
+    assert _decode_percent("50%25") == "50%"
+    eng = _engine()
+    mac = authorizer_mac(KEY, VECTORS["authorizer"], ORIGIN, "fetch", scope)
+    assert eng.capability_grant(
+        {"origin": ORIGIN, "capability": "fetch", "resource": scope, "authorizer_mac": mac}
+    )["ok"] is True
+    for row in VECTORS["bom_probes"]:
+        target = row["target"]
+        assert url_rejected(target) is row["rejected"], row["id"]
+        assert url_within(scope, target) is row["within"], row["id"]
+        got = url_scope(target)
+        expect = tuple(row["scope"]) if row["scope"] else None
+        assert got == expect, (row["id"], got)
+        assert got != ("https://h", "/public/secret"), row["id"]
+        out = eng.capability_check({"origin": ORIGIN, "kind": "fetch", "target": target})
+        assert out["ok"] is row["within"], row["id"]
+        if row["within"]:
+            assert out.get("allowed") is True, row["id"]
+        else:
+            assert out.get("allowed") is not True, row["id"]
+
+
 def test_relative_symlink_cannot_leave_the_grant(tmp_path):
     root = tmp_path / "base"
     docs = root / "fs" / "docs"

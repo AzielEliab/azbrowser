@@ -252,5 +252,28 @@ const nulFile = await dispatch("capability_check", {
 assert.equal(nulFile.ok, false);
 assert.equal(nulFile.receipt.action, "capability_check");
 
+const bomScope = "https://h/public";
+const bomMac = await authorizerMac(key, vectors.authorizer, origin, "fetch", bomScope);
+const bomProbeGrant = await dispatch("capability_grant", {
+  origin,
+  capability: "fetch",
+  resource: bomScope,
+  authorizer_mac: bomMac,
+}, "bom-probes");
+assert.equal(bomProbeGrant.ok, true);
+for (const row of vectors.bom_probes) {
+  assert.equal(urlRejected(row.target), row.rejected, row.id);
+  assert.equal(urlWithin(bomScope, row.target), row.within, row.id);
+  const got = urlScope(row.target);
+  assert.deepEqual(got, row.scope, row.id);
+  assert.notDeepEqual(got, ["https://h", "/public/secret"], row.id);
+  const out = await dispatch("capability_check", {
+    origin, kind: "fetch", target: row.target,
+  }, bomProbeGrant.session_id);
+  assert.equal(out.ok, row.within, row.id);
+  if (row.within) assert.equal(out.allowed, true, row.id);
+  else assert.notEqual(out.allowed, true, row.id);
+}
+
 setGrantAuthorizer(null);
 console.log("worker grant scope vectors ok");

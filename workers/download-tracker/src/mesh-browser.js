@@ -1544,24 +1544,34 @@ function dangerousSegment(text) {
   return name === "." || name === "..";
 }
 
+function feffHidesDot(text) {
+  const raw = String(text);
+  if (!raw.includes("\ufeff")) return false;
+  return dangerousSegment(raw.split("\ufeff").join(""));
+}
+
 function ambiguousUrlPath(path) {
+  // keepBom: TextDecoder drops one leading U+FEFF by default. The segment
+  // has to keep that character, then fail closed if removing every U+FEFF
+  // leaves ".", "..", or a dot segment with a ";" parameter. A literal
+  // "%" (%25) is unchanged.
   const parts = String(path).split("/");
   for (const seg of parts) {
     if (!seg) continue;
     const lower = seg.toLowerCase();
     if (lower.includes("%2f") || lower.includes("%5c")) return true;
-    const once = decodePercent(seg);
+    const once = decodePercent(seg, true);
     if (once == null) return true;
-    if (once.includes("\\")) return true;
+    if (once.includes("\\") || feffHidesDot(once)) return true;
     const name = once.split(";")[0];
     if ((name === "." || name === "..") && once !== name) return true;
     if (!once.includes("%")) continue;
-    const twice = decodePercent(once);
+    const twice = decodePercent(once, true);
     if (twice == null) {
       if (dangerousSegment(once)) return true;
       continue;
     }
-    if (dangerousSegment(twice)) return true;
+    if (dangerousSegment(twice) || feffHidesDot(twice)) return true;
   }
   return false;
 }
@@ -1584,7 +1594,7 @@ export function parseExpiresToken(token) {
   return value;
 }
 
-function decodePercent(value) {
+function decodePercent(value, keepBom = false) {
   const text = String(value);
   if (
     text.includes("\0")
@@ -1596,7 +1606,12 @@ function decodePercent(value) {
   const bytes = utf8Bytes(text);
   if (!bytes) return null;
   try {
-    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
+    // Grant URL segments pass keepBom so a leading U+FEFF stays in the
+    // text. File and collapse callers keep the default strip.
+    const decoded = new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: keepBom === true,
+    }).decode(new Uint8Array(bytes));
     if (hasControls(decoded)) return null;
     return decoded;
   } catch {

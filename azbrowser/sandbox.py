@@ -204,6 +204,19 @@ def _dangerous_segment(text: str) -> bool:
     return text.split(";", 1)[0] in {".", ".."}
 
 
+def _feff_hides_dot(text: str) -> bool:
+    """True when dropping every U+FEFF leaves ``.``, ``..``, or ``..;``.
+
+    ``_decode_percent`` keeps U+FEFF. A decoder that strips it, including
+    one leading BOM, can read that segment as a dot. The same check runs
+    after a second decode, so ``%EF%BB%BF`` and ``%25EF%25BB%25BF`` cannot
+    hide the dot either.
+    """
+    if "\ufeff" not in text:
+        return False
+    return _dangerous_segment(text.replace("\ufeff", ""))
+
+
 def _ambiguous_url_path(path: str) -> bool:
     """True when a server can read the path differently from WHATWG.
 
@@ -211,7 +224,10 @@ def _ambiguous_url_path(path: str) -> bool:
     percent sign: a second decode that fails is not a double encoding
     unless the once-decoded segment is already dangerous. ``%252e`` and
     ``%252f`` still decode to a dot or a slash and are refused. An
-    encoded slash or backslash and ``..;`` are refused.
+    encoded slash or backslash and ``..;`` are refused. A segment that
+    becomes ``.``, ``..``, or a dot segment with a ``;`` parameter after
+    every U+FEFF is removed is refused, including a percent-encoded BOM
+    and the same form after a second decode.
     """
     for seg in path.split("/"):
         if not seg:
@@ -222,7 +238,7 @@ def _ambiguous_url_path(path: str) -> bool:
         once = _decode_percent(seg)
         if once is None:
             return True
-        if "\\" in once:
+        if "\\" in once or _feff_hides_dot(once):
             return True
         name = once.split(";", 1)[0]
         if name in {".", ".."} and once != name:
@@ -234,7 +250,7 @@ def _ambiguous_url_path(path: str) -> bool:
             if _dangerous_segment(once):
                 return True
             continue
-        if _dangerous_segment(twice):
+        if _dangerous_segment(twice) or _feff_hides_dot(twice):
             return True
     return False
 
@@ -249,8 +265,11 @@ def url_rejected(value: str) -> bool:
     ``://`` cannot hide a ``+``. An encoded slash, an encoded backslash,
     a double-encoded dot or slash (``%252e``, ``%252f``), a
     percent-encoded C0 control or DEL, and ``..;`` are refused. A
-    literal percent (``%25``) is not a double encoding. AZ Browser does not
-    guess a second reading of the string.
+    segment that becomes ``.``, ``..``, or a dot segment with a ``;``
+    parameter after every U+FEFF is removed is refused, including
+    ``%EF%BB%BF`` and a second decode. A literal percent (``%25``) is
+    not a double encoding. AZ Browser does not guess a second reading
+    of the string.
     """
     if _forbidden_grant_text(value):
         return True
@@ -420,6 +439,7 @@ def _dotdot_left(path: str) -> bool:
 
 
 def _decode_percent(value: str) -> str | None:
+    """Percent-decode UTF-8 and keep U+FEFF. Dot checks strip it themselves."""
     if (
         "\x00" in value
         or "\\" in value

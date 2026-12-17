@@ -156,5 +156,27 @@
     {"id": "fragment-ends-host", "value": "https://files.example#/v1/x", "rejected": false}
   ],
   "control_codes": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,127],
-  "edge_codes": [32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279]
+  "edge_codes": [32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279],
+  "bom_probes": [
+    {"id": "literal-bom-dot-param", "target": "https://h/public/\ufeff..;/b", "rejected": true, "within": false, "scope": null},
+    {"id": "literal-bom-dot-param-pop", "target": "https://h/public/\ufeff..;/../secret", "rejected": true, "within": false, "scope": null},
+    {"id": "encoded-bom-dot-param", "target": "https://h/public/%EF%BB%BF..;/b", "rejected": true, "within": false, "scope": null},
+    {"id": "semicolon-dot", "target": "https://h/public/..;", "rejected": true, "within": false, "scope": null},
+    {"id": "second-decode-bom-dot-param", "target": "https://h/public/%25EF%25BB%25BF..;/b", "rejected": true, "within": false, "scope": null},
+    {"id": "literal-percent-50", "target": "https://h/public/50%25", "rejected": false, "within": true, "scope": ["https://h", "/public/50%"]},
+    {"id": "literal-percent-only", "target": "https://h/public/%25", "rejected": false, "within": true, "scope": ["https://h", "/public/%"]},
+    {"id": "literal-bom-dot", "target": "https://h/public/\ufeff../secret", "rejected": true, "within": false, "scope": null},
+    {"id": "literal-bom-dot-single", "target": "https://h/public/\ufeff./b", "rejected": true, "within": false, "scope": null},
+    {"id": "encoded-bom-dot", "target": "https://h/public/%EF%BB%BF../secret", "rejected": true, "within": false, "scope": null},
+    {"id": "encoded-bom-dot-lower", "target": "https://h/public/%ef%bb%bf..;/b", "rejected": true, "within": false, "scope": null},
+    {"id": "encoded-bom-dots-and-param", "target": "https://h/public/%EF%BB%BF%2e%2e%3b/b", "rejected": true, "within": false, "scope": null},
+    {"id": "second-decode-bom-dot", "target": "https://h/public/%25EF%25BB%25BF../secret", "rejected": true, "within": false, "scope": null},
+    {"id": "second-decode-bom-dot-param-pop", "target": "https://h/public/%25EF%25BB%25BF..;/../secret", "rejected": true, "within": false, "scope": null},
+    {"id": "double-leading-bom-dot-param", "target": "https://h/public/\ufeff\ufeff..;/b", "rejected": true, "within": false, "scope": null},
+    {"id": "interior-bom-between-dots", "target": "https://h/public/.\ufeff./secret", "rejected": true, "within": false, "scope": null},
+    {"id": "bom-after-dots", "target": "https://h/public/..\ufeff/secret", "rejected": true, "within": false, "scope": null},
+    {"id": "encoded-bom-between-dots", "target": "https://h/public/%2e%EF%BB%BF%2e/secret", "rejected": true, "within": false, "scope": null},
+    {"id": "interior-bom-name", "target": "https://h/public/a\ufeffb", "rejected": false, "within": true, "scope": ["https://h", "/public/a\ufeffb"]},
+    {"id": "encoded-bom-name", "target": "https://h/public/%EF%BB%BFfile", "rejected": false, "within": true, "scope": ["https://h", "/public/\ufefffile"]}
+  ]
 }

@@ -296,6 +296,17 @@ refused rather than clamped. A resource of `*` does not match every target.
 HMAC. Optional `expires` is a unix second inside the same HMAC; a past
 value is `grant_expired`. A decimal such as `2000000000.0` is refused.
 
+Correction 2026-12-17. A path segment that becomes `.`, `..`, or a
+dot segment with a `;` parameter after every U+FEFF is removed is
+refused. The check covers a literal U+FEFF in the segment and a
+percent-encoded BOM (`%EF%BB%BF`), including a BOM that shows up only
+after a second decode. While a grant URL segment is scored, Python
+and the Worker both keep that character through percent-decoding and
+then apply the same removal check, so a decoder that strips a leading
+U+FEFF cannot treat the segment as `..` while the grant allows it.
+A literal percent (`50%25`, `%25`,
+`50%25off`) stays allowed.
+
 A grant HMAC can be presented again. AZ Browser has no revocation list.
 A grant with no `expires` does not expire.
 
